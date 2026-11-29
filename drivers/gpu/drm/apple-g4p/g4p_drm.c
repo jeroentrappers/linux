@@ -1098,7 +1098,8 @@ static struct drm_gem_object *g4p_gem_prime_import_sg_table(struct drm_device *d
 }
 
 static const struct drm_driver g4p_drm_driver = {
-	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ,
+	/* 2026-11-29: timeline syncobjs (the Vulkan driver's timeline semaphores, exportable) */
+	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.open = g4p_drm_open,
 	.postclose = g4p_drm_postclose,
 	.gem_prime_import_sg_table = g4p_gem_prime_import_sg_table,
