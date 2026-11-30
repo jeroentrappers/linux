@@ -16,8 +16,9 @@
  *   100 ms in 10 ms steps), and 100 ms to settle before the link trains.
  *
  * Power off is iOS's power cycle without the restart: bb_on low.
- * bb_ldo is left alone: iOS's kernel never raises it either (only its
- * userspace does, for the USB side of the modem).
+ * bb_ldo is left alone by default: iOS's kernel never raises it either
+ * (only its userspace does, for the USB side of the modem). For bring-up,
+ * the use_ldo parameter raises it first when the node has ldo-gpios.
  */
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -32,6 +33,11 @@
 #define APPLE_BB_RESET_TIMEOUT_US	100000	/* ADT config[5] */
 #define APPLE_BB_SETTLE_MS		100	/* ADT config[9] */
 #define APPLE_BB_OFF_MS			250	/* ADT config[0] */
+#define APPLE_BB_LDO_OFF_MS		1000	/* ADT config[3] */
+
+static bool use_ldo;
+module_param(use_ldo, bool, 0644);
+MODULE_PARM_DESC(use_ldo, "Raise bb_ldo before powering the modem (bring-up)");
 
 struct apple_bb_pwrctrl {
 	struct pci_pwrctrl pwrctrl;
@@ -40,6 +46,7 @@ struct apple_bb_pwrctrl {
 	struct gpio_desc *bb_rst;	/* reset: released = input, read back */
 	struct gpio_desc *coredump;	/* optional, output */
 	struct gpio_desc *reset_det;	/* optional, input: asserted = modem in reset */
+	struct gpio_desc *ldo;		/* optional, PMU GPIO, output */
 };
 
 /* An Apple "release" leaves the pin to the modem: input, never driven inactive. */
@@ -59,6 +66,13 @@ static int apple_bb_power_on(struct pci_pwrctrl *pwrctrl)
 		container_of(pwrctrl, struct apple_bb_pwrctrl, pwrctrl);
 	struct device *dev = pwrctrl->dev;
 	int ret, rst;
+
+	if (bb->ldo && use_ldo) {
+		ret = gpiod_set_value_cansleep(bb->ldo, 1);
+		if (ret)
+			return ret;
+		msleep(10);
+	}
 
 	ret = gpiod_set_value_cansleep(bb->bb_on, 1);
 	if (ret)
@@ -108,6 +122,10 @@ static int apple_bb_power_off(struct pci_pwrctrl *pwrctrl)
 	apple_bb_release(bb->bb_rst);
 	ret = gpiod_set_value_cansleep(bb->bb_on, 0);
 	msleep(APPLE_BB_OFF_MS);
+	if (bb->ldo && gpiod_get_value_cansleep(bb->ldo) > 0) {
+		gpiod_set_value_cansleep(bb->ldo, 0);
+		msleep(APPLE_BB_LDO_OFF_MS);
+	}
 	return ret;
 }
 
@@ -137,6 +155,10 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 	bb->reset_det = devm_gpiod_get_optional(dev, "reset-detect", GPIOD_IN);
 	if (IS_ERR(bb->reset_det))
 		return dev_err_probe(dev, PTR_ERR(bb->reset_det), "reset-detect GPIO\n");
+
+	bb->ldo = devm_gpiod_get_optional(dev, "ldo", GPIOD_OUT_LOW);
+	if (IS_ERR(bb->ldo))
+		return dev_err_probe(dev, PTR_ERR(bb->ldo), "ldo GPIO\n");
 
 	bb->pwrctrl.power_on = apple_bb_power_on;
 	bb->pwrctrl.power_off = apple_bb_power_off;

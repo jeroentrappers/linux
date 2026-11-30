@@ -141,6 +141,7 @@
 			reset-gpios = <&pinctrl_ap 72 GPIO_ACTIVE_LOW>;
 			reset-detect-gpios = <&pinctrl_ap 121 GPIO_ACTIVE_LOW>;
 			coredump-gpios = <&pinctrl_ap 147 GPIO_ACTIVE_HIGH>;
+			ldo-gpios = <&pmu_gpio 14 GPIO_ACTIVE_HIGH>;
 		};
 	};
 };
