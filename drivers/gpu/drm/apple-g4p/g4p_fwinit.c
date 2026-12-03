@@ -187,7 +187,7 @@ static void g4p_config(struct g4p *g, void *c, const u64 *pio_va)
 	}
 	w64(c, 0x190 + 16 * 3, 0x201000000ULL);		/* slot 3 RGXRegs: listed, not mapped */
 	w32(c, 0x190 + 16 * 3 + 0xc, 0x20000);
-	w32(c, 0x250, 0);		/* GPC mode off: direct boot */
+	w32(c, 0x250, g->gpc);		/* GPC mode: 1 as iOS for a Fender-script boot (fw_idle), else 0 (direct) */
 	w32(c, 0x254, lockup_detect);	/* lockup detection (8.88: 0 to watch a stalled TA) */
 	w32(c, 0x258, 1);
 	w32(c, 0x274, 1);		/* agf_timeslice */
@@ -285,16 +285,18 @@ int g4p_fwinit_build(struct g4p *g, struct g4p_mmu *mmu, struct g4p_fwinit *fi, 
 
 	/* root B (§3, §6.3) */
 	/*
-	 * iOS: 1 = idle power-off enabled. Kept 0 for bring-up: the firmware has its own Fender window, and if
-	 * it powers the GPU down by itself, a later host RGX read hangs the SoC.
+	 * iOS: 1 = idle power-off enabled: the firmware powers the core off through its Fender window when idle,
+	 * and the Fender wakes it on the next host kick (SNOOP) and replays the boot script. Only with a GPC
+	 * boot (fw_idle); otherwise 0, as a host RGX read of a core the firmware powered off hangs the SoC.
 	 */
-	w32(b, LB_ROOT_B + 0x028, 0);
+	w32(b, LB_ROOT_B + 0x028, g->gpc);
 	w32(b, LB_ROOT_B + 0x034, 0x78);	/* gpu_temperature_limit */
 	w32(b, LB_ROOT_B + 0x018, 1);		/* agf_disable_all_context_switch: no context store (no PDS yet) */
 	w32(b, LB_ROOT_B + 0x04a, 1);
 	w32(b, LB_ROOT_B + 0xc66, 2746);	/* PowerTarget */
-	w32(b, LB_ROOT_B + 0xc6a, 300);		/* CLTMPerfMax */
-	w32(b, LB_ROOT_B + 0xc6e, 300);		/* PPMPerfLimit */
+	/* CLTMPerfMax / PPMPerfLimit: perf state x 100 (iOS 300 = state 3); the firmware's DVFS limit */
+	w32(b, LB_ROOT_B + 0xc6a, g->gpc ? 100 * g4p_perf_target(g) : 300);
+	w32(b, LB_ROOT_B + 0xc6e, g->gpc ? 100 * g4p_perf_target(g) : 300);
 	w32(b, LB_ROOT_B + 0xd0e, FB(LB_CTX_U32));
 	w32(b, LB_ROOT_B + 0xd12, FB(LB_CTX_PC));
 	w64(b, LB_CTX_PC, mmu->pc_dma);		/* per-context PC table [0] = CAT_BASE0 (§8.2) */
@@ -311,6 +313,12 @@ int g4p_fwinit_build(struct g4p *g, struct g4p_mmu *mmu, struct g4p_fwinit *fi, 
 u64 g4p_fwinit_list_a_va(struct g4p_fwinit *fi)
 {
 	return fi->list_a.gpuva;
+}
+
+/* GPC boot: the thermal cap as the firmware's DVFS limit (root B CLTMPerfMax), perf state x 100 */
+void g4p_fwinit_perf_limit(struct g4p_fwinit *fi, u32 state)
+{
+	put_unaligned_le32(100 * state, fi->list_b.cpu + LB_ROOT_B + 0xc6a);
 }
 
 void g4p_fwinit_free(struct device *dev, struct g4p_fwinit *fi)

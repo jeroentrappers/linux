@@ -25,10 +25,12 @@ struct seq_file;
 
 /* Fender, Apple's GPU power controller (AGX_CR_FNDR_*; re/GPU-BRINGUP.md 1, 8.11) */
 #define FNDR_CTRL		0x0000	/* 0x40000000 at wake; bit 29 is firmware state (8.11), never written */
+#define FNDR_CTRL_SNOOP		BIT(29)	/* set by the firmware: a host MTS kick wakes the core (8.11, isSnoopEnabled) */
+#define FNDR_PWR_INT		0x0014	/* TimerPowerInterruptStatus, W1C 7: Apple clears it before every kick */
 #define FNDR_PERF_CTL		0x1000	/* [3:0] perf state, bit 4 = request pending */
 #define FNDR_PERF_CTL_BUSY	BIT(4)
 #define FNDR_PERF_NEXT		0x1004	/* read only (iOS dumps it) */
-#define FNDR_SLEEP_TIMER	0x10000
+#define FNDR_SLEEP_TIMER	0x10000	/* also the ConfigRAM script the Fender replays on every core power-up (1.5) */
 /* never touched: +0x20000 (PERF_STATE_OVERRIDE; a write to it hung, GPU-BRINGUP 8.14), whatever brkosebay's stop does */
 #define FNDR_TIMEOUT_US		100000
 
@@ -66,6 +68,11 @@ struct g4p {
 	bool powered;
 	u32 perf_cur;				/* Fender state requested at the last wake / change */
 	u32 perf_cap;				/* thermal cap on it (cooling device; 0 = none yet) */
+	/*
+	 * This boot is a GPC boot (fw_idle): the Fender replays the boot writes on every core power-up and the
+	 * firmware powers the core off when idle by itself; the core may be off whenever no job is in flight.
+	 */
+	bool gpc;
 	bool have_id;
 	u32 core_rev, core_id;
 	struct dentry *debugfs;
@@ -201,6 +208,7 @@ struct g4p_fwinit {
 int g4p_fwinit_build(struct g4p *g, struct g4p_mmu *mmu, struct g4p_fwinit *fi, const struct g4p_bo *image,
 		     u32 *roots);
 void g4p_fwinit_free(struct device *dev, struct g4p_fwinit *fi);
+void g4p_fwinit_perf_limit(struct g4p_fwinit *fi, u32 state);
 bool g4p_fwinit_event(struct g4p_fwinit *fi, u32 *type, u32 *payload);
 void g4p_fwinit_show_log(struct seq_file *s, struct g4p_fwinit *fi);
 void g4p_fwinit_show_events(struct seq_file *s, struct g4p_fwinit *fi);
@@ -276,6 +284,10 @@ int g4p_ensure_booted_locked(struct g4p *g);
 void g4p_recover_locked(struct g4p *g, const char *why);
 void g4p_idle_off_locked(struct g4p *g);
 bool g4p_rgx_running(struct g4p *g);
+u32 g4p_perf_target(struct g4p *g);
+int g4p_fender_request(struct g4p *g, u32 state);
+void g4p_boot_perf_limit(struct g4p *g, u32 state);
+unsigned int g4p_idle_delay_ms(struct g4p *g);
 bool g4p_rgx_diag_ok(struct g4p *g);
 bool g4p_recovery_on(void);
 

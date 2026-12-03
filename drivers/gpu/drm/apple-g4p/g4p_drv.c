@@ -91,7 +91,7 @@ static unsigned int perf_state = 3;
 module_param(perf_state, uint, 0644);
 MODULE_PARM_DESC(perf_state, "GPU clock: Fender perf state each power-up requests, 1 = 365 MHz, 2 = 450, 3 = 500 (default); capped by thermal zones (GPU cooling device)");
 
-static u32 g4p_perf_target(struct g4p *g)
+u32 g4p_perf_target(struct g4p *g)
 {
 	u32 s = clamp(READ_ONCE(perf_state), 1U, (u32)G4P_PERF_MAX);
 
@@ -120,6 +120,26 @@ static int g4p_fender_perf(struct g4p *g, u32 val)
 
 	writel(val, g->fender + FNDR_PERF_CTL);
 	return readl_poll_timeout(g->fender + FNDR_PERF_CTL, v, !(v & FNDR_PERF_CTL_BUSY), 10, FNDR_TIMEOUT_US);
+}
+
+/*
+ * Apple's setGPCPerformanceState(s) (8.11): wait for no request pending (the firmware's own may be), request s, wait
+ * for the acknowledge and check the state. Fender only. For the GPC boot (g4p_boot.c): 0, then the target state,
+ * makes the Fender replay its script.
+ */
+int g4p_fender_request(struct g4p *g, u32 state)
+{
+	u32 v;
+	int ret;
+
+	ret = readl_poll_timeout(g->fender + FNDR_PERF_CTL, v, !(v & FNDR_PERF_CTL_BUSY), 10, FNDR_TIMEOUT_US);
+	if (!ret)
+		ret = g4p_fender_perf(g, FNDR_PERF_CTL_BUSY | state);
+	if (!ret && (readl(g->fender + FNDR_PERF_CTL) & 0xf) != state)
+		ret = -EIO;
+	if (!ret && state)
+		g->perf_cur = state;
+	return ret;
 }
 
 /* ProbeConfig::powerOn: empty script, sleep timer control, perf state 1, wait for the request to clear */
@@ -225,6 +245,7 @@ static void g4p_power_off_locked(struct g4p *g)
 	g->powered = false;
 	g->off_at = jiffies;
 	g4p_boot_free(g);	/* the GPU is off: its memory can go */
+	g->gpc = false;
 	dev_info(g->dev, "powered down\n");
 }
 
@@ -273,6 +294,15 @@ static irqreturn_t g4p_irq(int irq, void *data)
 
 	if (!READ_ONCE(g->irq_on) || READ_ONCE(g->wedged))
 		return IRQ_NONE;	/* re/GPU-RECOVERY.md: no RGX read outside a running boot */
+	/*
+	 * GPC boot: the firmware powers the core off by itself; an interrupt that arrives with it off (META off, so
+	 * its line has dropped) is not read or cleared. The stamps in memory are checked all the same.
+	 */
+	if (g->gpc && !g4p_rgx_running(g)) {
+		if (g->boot)
+			g4p_drm_irq(g);
+		return IRQ_NONE;
+	}
 	st = readl(g->rgx + 0x0ac8);
 
 	if (!(st & BIT(2)))
@@ -320,15 +350,17 @@ static int g4p_status_show(struct seq_file *s, void *unused)
 
 	mutex_lock(&g->lock);
 	seq_printf(s, "powered %d experimental %d read_id %d\n", g->powered, experimental, read_id);
-	seq_printf(s, "perf state %u (perf_state %u, thermal cap %u)\n", g->perf_cur, READ_ONCE(perf_state), g->perf_cap);
+	seq_printf(s, "perf state %u (perf_state %u, thermal cap %u)%s\n", g->perf_cur, READ_ONCE(perf_state), g->perf_cap,
+		   g->gpc ? ", GPC boot: the firmware's DVFS and idle power-off own the Fender" : "");
 	seq_printf(s, "recovery %d: %u recoveries (last: %s), wedged %d lost %d, boot failures %u, gpu-pll %s\n",
 		   READ_ONCE(recovery), g->recoveries, g->recoveries ? g->last_hang : "none", g->wedged, g->lost,
 		   g->boot_failures, g->gpu_pll ? "gated" : "not described");
 	if (g->misc_acg)
 		seq_printf(s, "pmgr misc-acg 0x%08x\n", readl(g->misc_acg));
 	if (g->powered) {	/* the Fender reads fine while ps_gfx is on (re/GPU-IOS-READS.md) */
-		seq_printf(s, "fender ctrl 0x%08x perf 0x%08x next 0x%08x\n", readl(g->fender + FNDR_CTRL),
-			   readl(g->fender + FNDR_PERF_CTL), readl(g->fender + FNDR_PERF_NEXT));
+		seq_printf(s, "fender ctrl 0x%08x perf 0x%08x next 0x%08x power int 0x%x\n", readl(g->fender + FNDR_CTRL),
+			   readl(g->fender + FNDR_PERF_CTL), readl(g->fender + FNDR_PERF_NEXT),
+			   readl(g->fender + FNDR_PWR_INT));
 	}
 	/* never read RGX here, only the values taken at power-up (AGX accepts 3.8 and 3.10) */
 	if (g->have_id)
@@ -415,6 +447,12 @@ bool g4p_rgx_running(struct g4p *g)
 
 bool g4p_rgx_diag_ok(struct g4p *g)
 {
+	/*
+	 * GPC boot: the firmware powers the core off microseconds after its last job, so a state read just before
+	 * a register read does not make it safe (a post-job dump hung the SoC). Diagnostic reads are off.
+	 */
+	if (g->gpc)
+		return false;
 	if (!g4p_rgx_running(g))
 		return false;
 	return !g->gpu_pll || (readl(g->gpu_pll) & PMGR_GPU_PLL_LOCKED);	/* 32-bit PMGR load only */
@@ -681,8 +719,13 @@ static int g4p_cool_set_cur(struct thermal_cooling_device *cdev, unsigned long s
 	mutex_lock(&g->lock);
 	WRITE_ONCE(g->perf_cap, G4P_PERF_MAX - state);
 	want = g4p_perf_target(g);
-	/* a running core changes state at once (the same request as the wake's); an off one at its next wake */
-	if (g->powered && !g->wedged && want != g->perf_cur) {
+	/*
+	 * GPC boot: the firmware's DVFS owns the perf state; the cap goes to it as CLTMPerfMax. Otherwise a running
+	 * core changes state at once (the same request as the wake's); an off one at its next wake.
+	 */
+	if (g->gpc && g->boot) {
+		g4p_boot_perf_limit(g, want);
+	} else if (g->powered && !g->wedged && want != g->perf_cur) {
 		ret = g4p_fender_perf(g, FNDR_PERF_CTL_BUSY | want);
 		if (ret)
 			dev_warn(g->dev, "Fender: perf state %u not acknowledged\n", want);

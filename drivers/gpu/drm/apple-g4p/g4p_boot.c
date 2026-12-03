@@ -42,6 +42,17 @@
 
 #define G4P_CHAN_RING_SIZE	144	/* 9 x 16, as AGXChannel::init */
 
+/*
+ * Firmware idle power-off, as iOS (re/GPU-BRINGUP.md 1.5, 8.11): a GPC boot. The boot writes go into the Fender's
+ * ConfigRAM script instead of RGX, the firmware gets GPC mode and idle power-off (root B +0x028), and powers the
+ * core off by itself when idle; the Fender wakes it on the next host MTS kick (SNOOP) and replays the script, so
+ * META boots again from its memory with no host work. While the core may be off the host never reads RGX
+ * without the Fender gate, and kicks as Apple does (power interrupt status cleared, no MTS read-back).
+ */
+static bool fw_idle;
+module_param(fw_idle, bool, 0644);
+MODULE_PARM_DESC(fw_idle, "GPC boot with the firmware's idle power-off, as iOS (experimental; applies at the next firmware boot)");
+
 static unsigned int cl_kick = RGX_CR_MTS_SCHEDULE_DM2;
 module_param(cl_kick, uint, 0644);
 MODULE_PARM_DESC(cl_kick, "MTS_SCHEDULE value for the C1 kick (bring-up experiments; AGX uses 0x12 for CL)");
@@ -94,6 +105,7 @@ struct g4p_boot {
 	u32 fender_perf;
 	u32 devctl_sent, devctl_done, devctl_last_us;
 	int irqs;	/* firmware interrupts seen by the end of the alive wait */
+	u32 kicks, snoop_wakes;	/* GPC boot: kicks, and those that had to wake the core (no SNOOP) */
 	/* CL channel (re/GPU-FIRST-JOB.md 2.1): state in heap 7, ring ctl + command pointers in heap 6 */
 	/*
 	 * Job memory mapped before the firmware boots (GPU-BRINGUP 8.34): pages mapped after boot were not
@@ -174,6 +186,56 @@ static void g4p_wr64_fenced(struct g4p *g, u64 val, u32 reg)
 {
 	writeq(val, g->rgx + reg);
 	readq(g->rgx + reg);
+}
+
+/*
+ * Fender ConfigRAM records (AGXFender 0x…850c420 / 0x…850c47c): {(0xff << 16) | RGX offset, value}; a 64-bit write is
+ * {offset + 4, high word} then {(0xff << 16) | offset, low word}. Apple reads every word back (Fender reads are safe).
+ */
+static void g4p_script_word(struct g4p *g, u32 *pos, u32 v)
+{
+	writel(v, g->fender + FNDR_SLEEP_TIMER + *pos);
+	readl(g->fender + FNDR_SLEEP_TIMER + *pos);
+	*pos += 4;
+}
+
+static void g4p_script_w32(struct g4p *g, u32 *pos, u32 reg, u32 val)
+{
+	g4p_script_word(g, pos, 0xff0000 | reg);
+	g4p_script_word(g, pos, val);
+}
+
+static void g4p_script_w64(struct g4p *g, u32 *pos, u32 reg, u64 val)
+{
+	g4p_script_word(g, pos, reg + 4);
+	g4p_script_word(g, pos, upper_32_bits(val));
+	g4p_script_w32(g, pos, reg, lower_32_bits(val));
+}
+
+/*
+ * A kick. GPC boot: as Apple's (0x…85016dc..0x…8501710): Fender power interrupt status cleared, then MTS_SCHEDULE
+ * with no read-back: the core may be off, and the Fender wakes it on the write (SNOOP, which the firmware arms).
+ * Without SNOOP a core that is off is woken first, as Apple's fallback (0x…84ff7e4) does.
+ */
+static void g4p_mts_kick(struct g4p *g, u32 val)
+{
+	if (!g->gpc) {
+		writel(val, g->rgx + RGX_CR_MTS_SCHEDULE);
+		readl(g->rgx + RGX_CR_MTS_SCHEDULE);
+		return;
+	}
+	writel(7, g->fender + FNDR_PWR_INT);
+	readl(g->fender + FNDR_PWR_INT);
+	if (!(readl(g->fender + FNDR_CTRL) & FNDR_CTRL_SNOOP) && !(readl(g->fender + FNDR_PERF_CTL) & 0xf)) {
+		u32 v;
+
+		g->boot->snoop_wakes++;
+		writel(FNDR_PERF_CTL_BUSY | g4p_perf_target(g), g->fender + FNDR_PERF_CTL);
+		if (readl_poll_timeout_atomic(g->fender + FNDR_PERF_CTL, v, !(v & FNDR_PERF_CTL_BUSY), 10, FNDR_TIMEOUT_US))
+			dev_warn_ratelimited(g->dev, "kick: core off without SNOOP, wake not acknowledged\n");
+	}
+	g->boot->kicks++;
+	writel(val, g->rgx + RGX_CR_MTS_SCHEDULE);
 }
 
 static int g4p_boot_args(struct g4p *g, struct g4p_boot *b)
@@ -416,6 +478,7 @@ int g4p_boot_start(struct g4p *g)
 	b = kzalloc_obj(*b);
 	if (!b)
 		return -ENOMEM;
+	g->gpc = READ_ONCE(fw_idle);	/* the init data (g4p_fwinit_build) and this boot's kicks follow it */
 	ret = g4p_mmu_init(g->dev, &b->mmu);
 	if (!ret)
 		ret = g4p_bo_alloc(g->dev, &b->mmu, G4P_HEAP_FW, fw->image_size, &b->image);
@@ -441,7 +504,11 @@ int g4p_boot_start(struct g4p *g)
 	if (ret)
 		dev_warn(g->dev, "separate BOs not mapped: %d\n", ret);
 	wmb();	/* tables and image in memory before the GPU can fetch them */
-	if (g->irq >= 0 && !g->irq_on) {
+	/*
+	 * The META trigger interrupt's handler reads and clears RGX 0x0ac8. GPC boot: not taken (the core may be off,
+	 * and the firmware signals through the AIC software interrupt instead, as iOS's IRQ 0x8a); completion is polled.
+	 */
+	if (g->irq >= 0 && !g->irq_on && !g->gpc) {
 		atomic_set(&g->irq_count, 0);
 		WRITE_ONCE(g->irq_on, true);	/* before the enable: the handler checks it */
 		enable_irq(g->irq);
@@ -450,6 +517,34 @@ int g4p_boot_start(struct g4p *g)
 	dev_info(g->dev, "META boot: image %pad (0x%zx), PC %pad, %u boot args\n", &b->image.dma, b->image.size,
 		 &b->mmu.pc_dma, fw->nr_cfg + 12);
 
+	if (g->gpc) {
+		/*
+		 * AGX prepareFirmwareForBoot, GPC path (re/GPU-META-BOOT.md table, steps b..h): the same writes as
+		 * the direct path, recorded, then SOFT_RESET = 0 and the terminator. bootFirmware then requests
+		 * perf state 1 and the Fender replays the script; the core is up from the power-up's wake, so it goes
+		 * through state 0 first. The perf override (+0x20000) Apple zeroes is never touched here (8.14).
+		 */
+		u32 pos = 0, v;
+
+		g4p_script_w64(g, &pos, RGX_CR_SOFT_RESET, G4P_SOFT_RESET_ALL);
+		g4p_script_w64(g, &pos, RGX_CR_SOFT_RESET, G4P_SOFT_RESET_NO_RASCALDUSTS);
+		g4p_script_w64(g, &pos, RGX_CR_SOFT_RESET, G4P_SOFT_RESET_GARTEN);
+		g4p_script_w32(g, &pos, RGX_CR_META_BOOT, 1);
+		g4p_script_w64(g, &pos, RGX_CR_BIF_CAT_BASE0, b->mmu.pc_dma);
+		g4p_script_w64(g, &pos, RGX_CR_SLC_CTRL_MISC, G4P_SLC_CTRL_MISC);
+		g4p_script_w64(g, &pos, RGX_CR_SLC_3808, 1);
+		g4p_script_w64(g, &pos, RGX_CR_SOFT_RESET, 0);
+		g4p_script_word(g, &pos, 0xffff0000);
+		ret = g4p_fender_request(g, 0);
+		if (!ret)
+			ret = g4p_fender_request(g, g4p_perf_target(g));
+		v = readl(g->fender + FNDR_PERF_CTL);
+		dev_info(g->dev, "META boot: GPC script %u bytes, replay %s (perf 0x%08x ctrl 0x%08x)\n", pos,
+			 ret ? "not acknowledged" : "requested", v, readl(g->fender + FNDR_CTRL));
+		if (ret)
+			return 0;	/* no alive event: the DRM path powers off and counts a failed boot */
+		goto wait_alive;
+	}
 	/* AGX prepareFirmwareForBoot, direct path, with upstream pvr_fw_start()'s read-back fences */
 	g4p_wr64_fenced(g, G4P_SOFT_RESET_ALL, RGX_CR_SOFT_RESET);
 	g4p_wr64_fenced(g, G4P_SOFT_RESET_NO_RASCALDUSTS, RGX_CR_SOFT_RESET);
@@ -463,6 +558,7 @@ int g4p_boot_start(struct g4p *g)
 	/* bootFirmware: release META */
 	g4p_wr64_fenced(g, 0, RGX_CR_SOFT_RESET);
 	udelay(3);
+wait_alive:
 	/* waitForFWAlive: iOS waits up to 10 s; event type 0 = alive (re/GPU-FW-INIT.md 7) */
 	for (b->alive_ms = 0; b->alive_ms < 2000 && !b->alive; b->alive_ms += 10) {
 		int seen = atomic_read(&g->irq_count);
@@ -490,6 +586,13 @@ int g4p_boot_start(struct g4p *g)
 
 	/* RGX reads only while the Fender still reports a non-zero perf state with no request pending */
 	b->fender_perf = readl(g->fender + 0x1000);
+	if (g->gpc) {	/* the firmware may power the core off at any time now: no snapshot */
+		b->ret = 0;
+		dev_info(g->dev, "META boot (GPC): %s after %u ms (%u events, %d IRQs), Fender perf 0x%08x ctrl 0x%08x\n",
+			 b->alive ? "firmware ALIVE" : "no alive event", b->alive_ms, b->nr_events, b->irqs,
+			 b->fender_perf, readl(g->fender + FNDR_CTRL));
+		return 0;
+	}
 	if (!(b->fender_perf & 0xf) || (b->fender_perf & BIT(4))) {
 		dev_warn(g->dev, "META boot: Fender perf 0x%08x after boot, not reading RGX\n", b->fender_perf);
 		b->ret = -EIO;
@@ -560,13 +663,12 @@ static int g4p_boot_devctl_entry(struct g4p *g, const u32 *entry)
 	if (!b || !b->alive || !g->powered)
 		return -ENODEV;
 	perf = readl(g->fender + 0x1000);
-	if (!(perf & 0xf) || (perf & BIT(4)))
+	if (!g->gpc && (!(perf & 0xf) || (perf & BIT(4))))
 		return -EIO;	/* GPU not in a running perf state: no RGX access */
 	wr = g4p_fwinit_ring_push(&b->fi, 3, entry);
 	if (wr < 0)
 		return wr;
-	writel(RGX_CR_MTS_SCHEDULE_DM0, g->rgx + RGX_CR_MTS_SCHEDULE);
-	readl(g->rgx + RGX_CR_MTS_SCHEDULE);
+	g4p_mts_kick(g, RGX_CR_MTS_SCHEDULE_DM0);
 	b->devctl_sent++;
 	for (b->devctl_last_us = 0; b->devctl_last_us < (type == 12 ? 2000000 : 100000); b->devctl_last_us += 10) {
 		g4p_fwinit_ack_trace_stats(&b->fi);	/* 8.89: the firmware blocks on a full statistics ring */
@@ -662,6 +764,13 @@ int g4p_boot_rgx_read(struct g4p *g, u32 off, u64 *val)
 	return 0;
 }
 
+/* GPC boot: a new thermal cap for the firmware's DVFS (root B CLTMPerfMax) */
+void g4p_boot_perf_limit(struct g4p *g, u32 state)
+{
+	if (g->boot)
+		g4p_fwinit_perf_limit(&g->boot->fi, state);
+}
+
 bool g4p_boot_alive(struct g4p *g)
 {
 	return g->boot && g->boot->alive && g->powered && g4p_gpu_running(g);
@@ -730,10 +839,8 @@ int g4p_boot_ring_kick(struct g4p *g, unsigned int ring, const u32 *entry, u32 k
 	wr = g4p_fwinit_ring_push(&g->boot->fi, ring, entry);
 	if (wr < 0)
 		return wr;
-	if (kick) {
-		writel(kick & 0xff, g->rgx + RGX_CR_MTS_SCHEDULE);
-		readl(g->rgx + RGX_CR_MTS_SCHEDULE);
-	}
+	if (kick)
+		g4p_mts_kick(g, kick & 0xff);
 	dev_info(g->dev, "C9 push ring %u {%08x %08x %08x %08x %08x} -> write index %d, kick %#x\n", ring, entry[0],
 		 entry[1], entry[2], entry[3], entry[4], wr, kick);
 	return 0;
@@ -859,6 +966,9 @@ void g4p_boot_pool_unmap(struct g4p *g, unsigned int ctx, unsigned int first, un
  */
 static bool g4p_gpu_running(struct g4p *g)
 {
+	/* GPC boot: a core the firmware powered off is woken by the kick itself (g4p_mts_kick) */
+	if (g->gpc)
+		return g->powered && !g->wedged;
 	return g4p_rgx_running(g);	/* Fender state != 0, no request pending, not wedged (g4p_drv.c) */
 }
 
@@ -919,8 +1029,7 @@ int g4p_boot_cl_c1(struct g4p *g)
 	wr = g4p_fwinit_ring_push(&b->fi, 2, entry);
 	if (wr < 0)
 		return wr;
-	writel(cl_kick & 0xff, g->rgx + RGX_CR_MTS_SCHEDULE);
-	readl(g->rgx + RGX_CR_MTS_SCHEDULE);
+	g4p_mts_kick(g, cl_kick & 0xff);
 	b->cl_ret = -ETIMEDOUT;
 	for (b->cl_us = 0; b->cl_us < 100000; b->cl_us += 10) {
 		if (g4p_fwinit_ring_read_index(&b->fi, 2) == (u32)wr) {
@@ -938,7 +1047,7 @@ int g4p_boot_cl_c1(struct g4p *g)
 	b->cl_state_24 = READ_ONCE(*(u32 *)(st + 0x24));
 	/* live MMU fault state after C1 (b->fault[] is the boot-time snapshot) */
 	perf = readl(g->fender + 0x1000);
-	if ((perf & 0xf) && !(perf & BIT(4))) {
+	if (!g->gpc && (perf & 0xf) && !(perf & BIT(4))) {
 		b->cl_fault[0] = readq(g->rgx + RGX_CR_BIF_FAULT_BANK0_MMU);
 		b->cl_fault[1] = readq(g->rgx + RGX_CR_BIF_FAULT_BANK0_REQ);
 		b->cl_fault[2] = readq(g->rgx + RGX_CR_BIF_FAULT_BANK1_MMU);
@@ -1547,8 +1656,7 @@ int g4p_boot_cl_job(struct g4p *g, unsigned int which)
 	wr = g4p_fwinit_ring_push(&b->fi, 2, entry);
 	if (wr < 0)
 		return wr;
-	writel(cl_kick & 0xff, g->rgx + RGX_CR_MTS_SCHEDULE);
-	readl(g->rgx + RGX_CR_MTS_SCHEDULE);
+	g4p_mts_kick(g, cl_kick & 0xff);
 
 	if (which == 8 && g->job_async) {	/* 8.68: completion from the IRQ (g4p_boot_job_done) */
 		j->which = which;
@@ -1789,6 +1897,9 @@ void g4p_boot_show(struct seq_file *s, struct g4p *g)
 		return;
 	}
 	seq_printf(s, "boot: image %pad size 0x%zx pc %pad\n", &b->image.dma, b->image.size, &b->mmu.pc_dma);
+	if (g->gpc)
+		seq_printf(s, "  GPC boot (fw_idle): %u kicks, %u woke the core without SNOOP; Fender power int 0x%x\n",
+			   b->kicks, b->snoop_wakes, g->powered ? readl(g->fender + FNDR_PWR_INT) : 0);
 	seq_printf(s, "  soft_reset 0x%016llx event_status 0x%016llx mslvctrl1 0x%08x\n", b->soft_reset,
 		   b->event_status, b->mslvctrl1);
 	seq_printf(s, "  slave port %s: T0 enable 0x%08x status 0x%08x, T1 enable 0x%08x status 0x%08x\n",

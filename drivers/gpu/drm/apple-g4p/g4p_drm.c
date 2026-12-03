@@ -35,6 +35,16 @@ static unsigned int idle_ms = 1000;
 module_param(idle_ms, uint, 0644);
 MODULE_PARM_DESC(idle_ms, "power the GPU off this long after the last DRM submit (0 = stay on); 8.67");
 
+/* GPC boot (fw_idle): the firmware powers the core off between jobs itself; the host power-off only frees memory */
+static unsigned int idle_ms_gpc = 30000;
+module_param(idle_ms_gpc, uint, 0644);
+MODULE_PARM_DESC(idle_ms_gpc, "with fw_idle: power the GPU off and free its memory this long after the last submit (0 = stay on)");
+
+unsigned int g4p_idle_delay_ms(struct g4p *g)
+{
+	return g->gpc ? READ_ONCE(idle_ms_gpc) : READ_ONCE(idle_ms);
+}
+
 static bool raw_jobs;
 module_param(raw_jobs, bool, 0644);
 MODULE_PARM_DESC(raw_jobs, "accept HEAP, CMD and REG records in DRM job images (bring-up tools only: they reach memory and registers outside the file's context)");
@@ -893,8 +903,8 @@ static int g4p_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		}
 	}
 	g->job_ctx = 0;
-	if (idle_ms && g->boot)
-		mod_delayed_work(system_wq, &g->idle_work, msecs_to_jiffies(idle_ms));
+	if (g4p_idle_delay_ms(g) && g->boot)
+		mod_delayed_work(system_wq, &g->idle_work, msecs_to_jiffies(g4p_idle_delay_ms(g)));
 	mutex_unlock(&g->lock);
 out_img:
 	kvfree(img);
@@ -965,8 +975,8 @@ static int g4p_ioctl_submit_render(struct drm_device *drm, void *data, struct dr
 		ret = g4p_render_submit(g, ctx, ta, td, timeout_ms, &a->status, &a->elapsed_us);
 	if (!ret && a->status)
 		g4p_recover_locked(g, a->status == 2 ? "render: 3D did not finish" : "render: TA did not finish");
-	if (idle_ms && g->boot)
-		mod_delayed_work(system_wq, &g->idle_work, msecs_to_jiffies(idle_ms));
+	if (g4p_idle_delay_ms(g) && g->boot)
+		mod_delayed_work(system_wq, &g->idle_work, msecs_to_jiffies(g4p_idle_delay_ms(g)));
 	mutex_unlock(&g->lock);
 out:
 	kfree(td);
