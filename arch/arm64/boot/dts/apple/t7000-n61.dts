@@ -496,7 +496,7 @@
  * 300 MHz), 90 C is "hot" and 100 C (the ADT's alarm-temp) shuts down,
  * below the hardware SoCHOT failsafe at 120 / 125 C. The GPU steps down
  * from 65 C (its Fender perf state, 500 / 450 / 365 MHz), before the CPUs.
- * TCC sensor 2 sits in the CPU complex: CPU cooling only.
+ * TCC sensor 2 (sensor ID 4) sits in the CPU complex: CPU cooling only.
  */
 &gpu {
 	#cooling-cells = <2>;
@@ -592,23 +592,23 @@
 			};
 		};
 
-		tcc2-thermal {
+		cpu-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
-			thermal-sensors = <&die_temp 2>;
+			thermal-sensors = <&die_temp 4>;
 
 			trips {
-				tcc2_cpu: cpu-passive {
+				cpu_alert: cpu-passive {
 					temperature = <70000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
-				tcc2-hot {
+				cpu-hot {
 					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "hot";
 				};
-				tcc2-critical {
+				cpu-crit {
 					temperature = <100000>;
 					hysteresis = <0>;
 					type = "critical";
@@ -617,7 +617,7 @@
 
 			cooling-maps {
 				map0 {
-					trip = <&tcc2_cpu>;
+					trip = <&cpu_alert>;
 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};

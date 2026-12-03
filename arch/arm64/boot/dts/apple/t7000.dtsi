@@ -524,8 +524,8 @@
 		};
 
 		/*
-		 * PMGR SOC die temperature sensors 0 / 1 and TCC sensor 2
-		 * (tempsensor,t7000): sensor IDs 0, 1, 2.
+		 * Die temperature sensors (tempsensor,t7000): IDs 0 / 1 power
+		 * manager, 2..4 CPU complex (TCC0..2), as in Apple's tempsensor0..4.
 		 */
 		die_temp: thermal-sensor@20e02b000 {
 			compatible = "apple,t7000-thermal";
