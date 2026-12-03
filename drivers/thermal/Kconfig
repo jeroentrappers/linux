@@ -432,6 +432,15 @@ depends on ARCH_MEDIATEK || COMPILE_TEST
 source "drivers/thermal/mediatek/Kconfig"
 endmenu
 
+config APPLE_T7000_THERMAL
+	tristate "Apple T7000 (A8) on-die temperature sensors"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on OF
+	help
+	  Thermal zones for the die temperature sensors of the Apple A8
+	  (T7000), as in the iPhone 6. The sensors are read with the
+	  calibration the boot chain programs.
+
 config AMLOGIC_THERMAL
 	tristate "Amlogic Thermal Support"
 	default ARCH_MESON
