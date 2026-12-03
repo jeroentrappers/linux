@@ -36,6 +36,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/power/bq27xxx_battery.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 
 /* S5L UART registers */
 #define UART_ULCON		0x00
@@ -379,6 +381,40 @@ static void swi_put_master(void *data)
 	put_device(&((struct i2c_client *)data)->dev);
 }
 
+/*
+ * debugfs apple-swi/charger: the gauge's charge-authority registers, read only (iOS's AppleHDQGasGauge daemon reads
+ * them with gauge firmware >= 0x0501 and publishes them as ChargerData): 0x68 NotChargingReason (bit 4 charger
+ * timeout, bit 5 charger watchdog), 0x74 ChargerStatus, 0x75 ChargingCurrent, 0x76 ChargingVoltage, 0x77
+ * ChargerAlert; with Flags, Temperature, Voltage and StateOfCharge for context. Nothing is written to the gauge.
+ */
+static int swi_charger_show(struct seq_file *s, void *unused)
+{
+	static const struct { u8 reg; bool single; const char *name; } regs[] = {
+		{ 0x68, true, "NotChargingReason" }, { 0x74, true, "ChargerStatus" },
+		{ 0x75, true, "ChargingCurrent" }, { 0x76, true, "ChargingVoltage" },
+		{ 0x77, true, "ChargerAlert" }, { 0x0a, false, "Flags" },
+		{ 0x06, false, "Temperature" }, { 0x08, false, "Voltage" },
+		{ 0x2c, false, "StateOfCharge" },
+	};
+	struct apple_swi *swi = s->private;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(regs); i++) {
+		int v = swi_bq27xxx_read(&swi->di, regs[i].reg, regs[i].single);
+
+		if (v < 0)
+			seq_printf(s, "0x%02x %-18s error %d\n", regs[i].reg, regs[i].name, v);
+		else
+			seq_printf(s, "0x%02x %-18s 0x%04x (%d)\n", regs[i].reg, regs[i].name, v, v);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(swi_charger);
+
+static void swi_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
 static int apple_swi_setup(struct platform_device *pdev,
 			   struct i2c_client *master)
 {
@@ -426,6 +462,15 @@ static int apple_swi_setup(struct platform_device *pdev,
 	ret = bq27xxx_battery_setup(&swi->di);
 	if (ret)
 		return ret;
+
+	{
+		struct dentry *d = debugfs_create_dir("apple-swi", NULL);
+
+		debugfs_create_file("charger", 0400, d, swi, &swi_charger_fops);
+		ret = devm_add_action_or_reset(dev, swi_debugfs_remove, d);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
