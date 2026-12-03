@@ -524,14 +524,14 @@
 		};
 
 		/*
-		 * PMGR SOC die temperature sensors 0 / 1 (tempsensor,t7000). The
-		 * TCC page (0x202230000, TCC sensor 2) is left out until its
-		 * accesses are verified.
+		 * PMGR SOC die temperature sensors 0 / 1 and TCC sensor 2
+		 * (tempsensor,t7000): sensor IDs 0, 1, 2.
 		 */
 		die_temp: thermal-sensor@20e02b000 {
 			compatible = "apple,t7000-thermal";
-			reg = <0x2 0x0e02b000 0x0 0x1000>;
-			reg-names = "soc";
+			reg = <0x2 0x0e02b000 0x0 0x1000>,
+			      <0x2 0x02230000 0x0 0x1000>;
+			reg-names = "soc", "tcc";
 			#thermal-sensor-cells = <1>;
 		};
 
