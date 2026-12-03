@@ -83,12 +83,13 @@ MODULE_PARM_DESC(max_boot_failures, "firmware boots without an alive event in a 
  * [23:16] mirrors the Fender request); ADT perf-states 1..3 = 365 / 450 / 500 MHz at the fused 872 / 897 / 913 mV,
  * which PMGR's DVFM hardware sets over DWI by itself (8.11 test B: BUCK1 0x57 at state 1). iOS's kernel requests
  * only 1 (firmware boot) and 0 (off); run-time changes on iOS are the firmware's own DVFS, which never left state
- * 1 under our load. perf_state picks the state every wake requests; a thermal zone caps it (cooling device).
+ * 1 under our load. perf_state picks the state every wake requests (default 3 since 2026-12-03: full GLES3 / 3.1
+ * samples at 500 MHz showed no regression); a thermal zone caps it (cooling device).
  */
 #define G4P_PERF_MAX	3
-static unsigned int perf_state = 1;
+static unsigned int perf_state = 3;
 module_param(perf_state, uint, 0644);
-MODULE_PARM_DESC(perf_state, "GPU clock: Fender perf state each power-up requests, 1 = 365 MHz (default), 2 = 450, 3 = 500; capped by thermal zones (GPU cooling device)");
+MODULE_PARM_DESC(perf_state, "GPU clock: Fender perf state each power-up requests, 1 = 365 MHz, 2 = 450, 3 = 500 (default); capped by thermal zones (GPU cooling device)");
 
 static u32 g4p_perf_target(struct g4p *g)
 {
