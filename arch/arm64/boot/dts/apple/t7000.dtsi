@@ -523,6 +523,18 @@
 			interrupts = <AIC_IRQ 4 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		/*
+		 * PMGR SOC die temperature sensors 0 / 1 (tempsensor,t7000). The
+		 * TCC page (0x202230000, TCC sensor 2) is left out until its
+		 * accesses are verified.
+		 */
+		die_temp: thermal-sensor@20e02b000 {
+			compatible = "apple,t7000-thermal";
+			reg = <0x2 0x0e02b000 0x0 0x1000>;
+			reg-names = "soc";
+			#thermal-sensor-cells = <1>;
+		};
+
 		aic: interrupt-controller@20e100000 {
 			compatible = "apple,t7000-aic", "apple,aic";
 			reg = <0x2 0x0e100000 0x0 0x100000>;

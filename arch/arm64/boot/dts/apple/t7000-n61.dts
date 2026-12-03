@@ -9,6 +9,7 @@
 #include "t7000-6.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/ti-drv260x.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	compatible = "apple,n61", "apple,t7000", "apple,arm-platform";
@@ -487,4 +488,85 @@
 /* GPU bring-up driver (drivers/gpu/drm/apple-g4p): binds without touching the hardware; power-up only on request */
 &gpu {
 	status = "okay";
+};
+
+/*
+ * Die temperature zones. No fan and a small case: the CPUs throttle from
+ * 70 C (apple-soc-cpufreq is the cooling device, step by step down to
+ * 300 MHz), 90 C is "hot" and 100 C (the ADT's alarm-temp) shuts down,
+ * below the hardware SoCHOT failsafe at 120 / 125 C. The GPU runs at its
+ * lowest Fender state for now and is not a cooling device yet.
+ */
+&cpu0 {
+	#cooling-cells = <2>;
+};
+
+&cpu1 {
+	#cooling-cells = <2>;
+};
+
+/ {
+	thermal-zones {
+		soc0-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&die_temp 0>;
+
+			trips {
+				soc0_cpu: cpu-passive {
+					temperature = <70000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				soc0-hot {
+					temperature = <90000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+				soc0-critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc0_cpu>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc1-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&die_temp 1>;
+
+			trips {
+				soc1_cpu: cpu-passive {
+					temperature = <70000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				soc1-hot {
+					temperature = <90000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+				soc1-critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc1_cpu>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
 };
