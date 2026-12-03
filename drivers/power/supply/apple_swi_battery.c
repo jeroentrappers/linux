@@ -22,6 +22,15 @@
  * The gauge uses the standard bq27541 command set, so the reading and the
  * power_supply side are left to the bq27xxx driver. Nothing is ever written
  * to the gauge.
+ *
+ * The gauge is also the charge authority: the charger takes its charge
+ * current and voltage from it. When the gauge's charge timer runs out it
+ * latches a charger timeout (NotChargingReason bit 4, or bit 5 for its
+ * watchdog) and asks for 0 mA until the charger is put through its HDQ
+ * mode once more. iOS's AppleSN2400Charger does that (resetChargeTimer):
+ * the bus handshake (0x1d = 0x04, bit 5), held for 8 s, then released;
+ * at most every 300 s and only below 90 % charge. This driver does the
+ * same from a check once a minute.
  */
 
 #include <linux/bitfield.h>
@@ -30,6 +39,7 @@
 #include <linux/i2c.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -38,6 +48,7 @@
 #include <linux/power/bq27xxx_battery.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
+#include <linux/workqueue.h>
 
 /* S5L UART registers */
 #define UART_ULCON		0x00
@@ -85,6 +96,19 @@
 #define SWI_BREAK_US		1146
 #define SWI_RESPONSE_US		320	/* gauge answers within this */
 
+/* iOS resetChargeTimer (re/SN2400.md 3): the hold, the shortest period and the charge level it applies below */
+#define SWI_CHG_CHECK_MS	60000
+#define SWI_CHG_HOLD_MS		8000
+#define SWI_CHG_PERIOD_MS	300000
+#define SWI_CHG_MAX_SOC		90
+#define BQ_NOT_CHARGING_REASON	0x68
+#define BQ_NCR_TIMEOUT		(BIT(4) | BIT(5))	/* charger timeout, charger watchdog timeout */
+#define BQ_SOC			0x2c
+
+static bool charge_timer_reset = true;
+module_param(charge_timer_reset, bool, 0644);
+MODULE_PARM_DESC(charge_timer_reset, "Clear a charge timeout the gauge latched, as iOS does (default on)");
+
 struct apple_swi {
 	struct device *dev;
 	void __iomem *base;
@@ -93,6 +117,10 @@ struct apple_swi {
 	bool granted;
 	bool suspended;		/* system sleep: no HDQ traffic */
 	struct bq27xxx_device_info di;
+	struct delayed_work chg_work;	/* the charge timeout check */
+	unsigned long chg_reset_at;	/* jiffies of the last reset (valid if chg_resets) */
+	unsigned int chg_resets;
+	u8 chg_reason;			/* NotChargingReason at the last check */
 };
 
 static inline u32 swi_rd(struct apple_swi *swi, u32 reg)
@@ -382,6 +410,60 @@ static void swi_put_master(void *data)
 }
 
 /*
+ * iOS's resetChargeTimer: the charger in HDQ mode (the bus grant) for 8 s, then released. The lock keeps every
+ * gauge read out meanwhile: one would release the bus at its end and cut the hold short.
+ */
+static void swi_charge_timer_reset(struct apple_swi *swi)
+{
+	int ret;
+
+	ret = swi_begin(swi);
+	if (!ret) {
+		swi_release(swi);	/* a fresh request, as iOS: 0x1d = 0, then 0x04 and bit 5 */
+		ret = swi_grant(swi);
+		if (ret)
+			swi_end(swi);
+	}
+	if (ret) {
+		dev_warn(swi->dev, "charge timer reset: no bus grant: %d\n", ret);
+		return;
+	}
+	msleep(SWI_CHG_HOLD_MS);
+	swi_release(swi);
+	swi_end(swi);
+	swi->chg_reset_at = jiffies;
+	swi->chg_resets++;
+}
+
+static void swi_chg_work(struct work_struct *work)
+{
+	struct apple_swi *swi = container_of(to_delayed_work(work), struct apple_swi, chg_work);
+	int reason, soc;
+
+	reason = swi_bq27xxx_read(&swi->di, BQ_NOT_CHARGING_REASON, true);
+	soc = swi_bq27xxx_read(&swi->di, BQ_SOC, false);
+	if (reason >= 0)
+		swi->chg_reason = reason;
+	if (READ_ONCE(charge_timer_reset) && reason >= 0 && (reason & BQ_NCR_TIMEOUT) &&
+	    soc >= 0 && soc < SWI_CHG_MAX_SOC &&
+	    (!swi->chg_resets ||
+	     time_after(jiffies, swi->chg_reset_at + msecs_to_jiffies(SWI_CHG_PERIOD_MS)))) {
+		dev_info(swi->dev, "gauge reports a charger timeout (NotChargingReason 0x%02x, %d %%): resetting the charge timer\n",
+			 reason, soc);
+		swi_charge_timer_reset(swi);
+	}
+	if (!READ_ONCE(swi->suspended))
+		mod_delayed_work(system_percpu_wq, &swi->chg_work, msecs_to_jiffies(SWI_CHG_CHECK_MS));
+}
+
+static void swi_chg_stop(void *data)
+{
+	struct apple_swi *swi = data;
+
+	cancel_delayed_work_sync(&swi->chg_work);
+}
+
+/*
  * debugfs apple-swi/charger: the gauge's charge-authority registers, read only (iOS's AppleHDQGasGauge daemon reads
  * them with gauge firmware >= 0x0501 and publishes them as ChargerData): 0x68 NotChargingReason (bit 4 charger
  * timeout, bit 5 charger watchdog), 0x74 ChargerStatus, 0x75 ChargingCurrent, 0x76 ChargingVoltage, 0x77
@@ -406,6 +488,11 @@ static int swi_charger_show(struct seq_file *s, void *unused)
 		else
 			seq_printf(s, "0x%02x %-18s 0x%04x (%d)\n", regs[i].reg, regs[i].name, v, v);
 	}
+	seq_printf(s, "charge timer resets %u (%s)", swi->chg_resets,
+		   READ_ONCE(charge_timer_reset) ? "on" : "off");
+	if (swi->chg_resets)
+		seq_printf(s, ", last %u s ago", jiffies_to_msecs(jiffies - swi->chg_reset_at) / 1000);
+	seq_putc(s, '\n');
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(swi_charger);
@@ -463,6 +550,12 @@ static int apple_swi_setup(struct platform_device *pdev,
 	if (ret)
 		return ret;
 
+	INIT_DELAYED_WORK(&swi->chg_work, swi_chg_work);
+	ret = devm_add_action_or_reset(dev, swi_chg_stop, swi);
+	if (ret)
+		return ret;
+	mod_delayed_work(system_percpu_wq, &swi->chg_work, msecs_to_jiffies(5000));
+
 	{
 		struct dentry *d = debugfs_create_dir("apple-swi", NULL);
 
@@ -506,6 +599,7 @@ static int swi_suspend(struct device *dev)
 	struct apple_swi *swi = dev_get_drvdata(dev);
 
 	WRITE_ONCE(swi->suspended, true);
+	cancel_delayed_work_sync(&swi->chg_work);
 	cancel_delayed_work_sync(&swi->di.work);
 
 	return 0;
@@ -517,6 +611,7 @@ static int swi_resume(struct device *dev)
 
 	WRITE_ONCE(swi->suspended, false);
 	mod_delayed_work(system_percpu_wq, &swi->di.work, 0);
+	mod_delayed_work(system_percpu_wq, &swi->chg_work, msecs_to_jiffies(SWI_CHG_CHECK_MS));
 
 	return 0;
 }
