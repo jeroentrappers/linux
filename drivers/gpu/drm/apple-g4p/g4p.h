@@ -64,6 +64,8 @@ struct g4p {
 	u32 bridge11_cfg[G4P_BRIDGE11_WORDS];	/* words from offset 0 */
 	struct mutex lock;
 	bool powered;
+	u32 perf_cur;				/* Fender state requested at the last wake / change */
+	u32 perf_cap;				/* thermal cap on it (cooling device; 0 = none yet) */
 	bool have_id;
 	u32 core_rev, core_id;
 	struct dentry *debugfs;

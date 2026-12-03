@@ -29,6 +29,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/thermal.h>
 #include <linux/vmalloc.h>
 
 #include "g4p.h"
@@ -77,6 +78,25 @@ static unsigned int max_boot_failures = 3;
 module_param(max_boot_failures, uint, 0644);
 MODULE_PARM_DESC(max_boot_failures, "firmware boots without an alive event in a row before the GPU is given up (until debugfs recover; default 3)");
 
+/*
+ * GPU clock (2026-12-03): the Fender perf state is the GFX DVFM table index (re/GPU-BRINGUP.md 8.4 / 8.12: c200
+ * [23:16] mirrors the Fender request); ADT perf-states 1..3 = 365 / 450 / 500 MHz at the fused 872 / 897 / 913 mV,
+ * which PMGR's DVFM hardware sets over DWI by itself (8.11 test B: BUCK1 0x57 at state 1). iOS's kernel requests
+ * only 1 (firmware boot) and 0 (off); run-time changes on iOS are the firmware's own DVFS, which never left state
+ * 1 under our load. perf_state picks the state every wake requests; a thermal zone caps it (cooling device).
+ */
+#define G4P_PERF_MAX	3
+static unsigned int perf_state = 1;
+module_param(perf_state, uint, 0644);
+MODULE_PARM_DESC(perf_state, "GPU clock: Fender perf state each power-up requests, 1 = 365 MHz (default), 2 = 450, 3 = 500; capped by thermal zones (GPU cooling device)");
+
+static u32 g4p_perf_target(struct g4p *g)
+{
+	u32 s = clamp(READ_ONCE(perf_state), 1U, (u32)G4P_PERF_MAX);
+
+	return min(s, g->perf_cap ?: (u32)G4P_PERF_MAX);
+}
+
 bool g4p_recovery_on(void)
 {
 	return READ_ONCE(recovery);
@@ -108,7 +128,8 @@ static int g4p_fender_wake(struct g4p *g)
 
 	writel(0xffff0000, g->fender + FNDR_SLEEP_TIMER);
 	writel(0x40000000, g->fender + FNDR_CTRL);
-	ret = g4p_fender_perf(g, FNDR_PERF_CTL_BUSY | 1);
+	g->perf_cur = g4p_perf_target(g);
+	ret = g4p_fender_perf(g, FNDR_PERF_CTL_BUSY | g->perf_cur);
 	udelay(10);
 	return ret;
 }
@@ -298,6 +319,7 @@ static int g4p_status_show(struct seq_file *s, void *unused)
 
 	mutex_lock(&g->lock);
 	seq_printf(s, "powered %d experimental %d read_id %d\n", g->powered, experimental, read_id);
+	seq_printf(s, "perf state %u (perf_state %u, thermal cap %u)\n", g->perf_cur, READ_ONCE(perf_state), g->perf_cap);
 	seq_printf(s, "recovery %d: %u recoveries (last: %s), wedged %d lost %d, boot failures %u, gpu-pll %s\n",
 		   READ_ONCE(recovery), g->recoveries, g->recoveries ? g->last_hang : "none", g->wedged, g->lost,
 		   g->boot_failures, g->gpu_pll ? "gated" : "not described");
@@ -632,6 +654,50 @@ static int g4p_check_ranges(struct platform_device *pdev)
 	return 0;
 }
 
+/* thermal cooling device: state k caps the GPU at Fender state G4P_PERF_MAX - k (k = 0: no cap) */
+static int g4p_cool_get_max(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	*state = G4P_PERF_MAX - 1;
+	return 0;
+}
+
+static int g4p_cool_get_cur(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	struct g4p *g = cdev->devdata;
+
+	*state = G4P_PERF_MAX - (READ_ONCE(g->perf_cap) ?: G4P_PERF_MAX);
+	return 0;
+}
+
+static int g4p_cool_set_cur(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	struct g4p *g = cdev->devdata;
+	int ret = 0;
+	u32 want;
+
+	if (state > G4P_PERF_MAX - 1)
+		return -EINVAL;
+	mutex_lock(&g->lock);
+	WRITE_ONCE(g->perf_cap, G4P_PERF_MAX - state);
+	want = g4p_perf_target(g);
+	/* a running core changes state at once (the same request as the wake's); an off one at its next wake */
+	if (g->powered && !g->wedged && want != g->perf_cur) {
+		ret = g4p_fender_perf(g, FNDR_PERF_CTL_BUSY | want);
+		if (ret)
+			dev_warn(g->dev, "Fender: perf state %u not acknowledged\n", want);
+		else
+			g->perf_cur = want;
+	}
+	mutex_unlock(&g->lock);
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops g4p_cool_ops = {
+	.get_max_state = g4p_cool_get_max,
+	.get_cur_state = g4p_cool_get_cur,
+	.set_cur_state = g4p_cool_set_cur,
+};
+
 static int g4p_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -714,6 +780,13 @@ static int g4p_probe(struct platform_device *pdev)
 	debugfs_create_file("gfx", 0200, g->debugfs, g, &g4p_gfx_fops);
 	debugfs_create_file("gfxout", 0400, g->debugfs, g, &g4p_gfxout_fops);
 	debugfs_create_file("recover", 0200, g->debugfs, g, &g4p_recover_fops);
+	if (of_property_present(dev->of_node, "#cooling-cells")) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = devm_thermal_of_cooling_device_register(dev, 0, "apple-g4p", g, &g4p_cool_ops);
+		if (IS_ERR(cdev))
+			dev_warn(dev, "GPU is not a cooling device: %pe\n", cdev);
+	}
 	ret = g4p_drm_register(g);
 	if (ret)
 		dev_warn(dev, "DRM device not registered: %d\n", ret);
