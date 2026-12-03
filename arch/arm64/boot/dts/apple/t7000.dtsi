@@ -143,11 +143,17 @@
 			      <0x2 0x01e00000 0x0 0x100000>,
 			      <0x2 0x01f00000 0x0 0x1000>,
 			      <0x2 0x01f80000 0x0 0x1000>,
-			      <0x2 0x0e032000 0x0 0x4>;
-			reg-names = "rgx", "fender", "bridge10", "bridge11", "misc-acg";
+			      <0x2 0x0e032000 0x0 0x4>,
+			      <0x2 0x0e104090 0x0 0x4>;
+			reg-names = "rgx", "fender", "bridge10", "bridge11", "misc-acg", "aic-sw";
 			power-domains = <&ps_gfx>;
-			/* firmware -> host (META_SP_MSLVIRQSTATUS TRIGVECT2); ADT sgx interrupts[0] */
-			interrupts = <AIC_IRQ 0x86 IRQ_TYPE_LEVEL_HIGH>;
+			/*
+			 * firmware -> host: META_SP_MSLVIRQSTATUS TRIGVECT2 (ADT sgx interrupts[0]); and the AIC
+			 * software interrupt the firmware sets itself in a GPC boot (ADT meta-sw-interrupt, cleared
+			 * through the AIC SW_CLR word "aic-sw")
+			 */
+			interrupts = <AIC_IRQ 0x86 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 0x8a IRQ_TYPE_LEVEL_HIGH>;
 			apple,bridge10-settings = <0x18 0x80010004>;
 			apple,bridge11-settings =
 				<0x007c7c01 0x007c7c01 0x007c7c01 0x007c7901 0x007c7901 0x007c7c01 0x007c7c01 0x007c7c01>,

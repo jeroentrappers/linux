@@ -424,6 +424,10 @@ void g4p_boot_irq_off(struct g4p *g)
 		disable_irq(g->irq);	/* waits for a handler that runs */
 		WRITE_ONCE(g->irq_on, false);
 	}
+	if (g->sw_irq_on) {
+		disable_irq(g->sw_irq);
+		WRITE_ONCE(g->sw_irq_on, false);
+	}
 }
 
 /* from the IRQ handler: keep the host-bound trace/statistics rings drained */
@@ -508,6 +512,12 @@ int g4p_boot_start(struct g4p *g)
 	 * The META trigger interrupt's handler reads and clears RGX 0x0ac8. GPC boot: not taken (the core may be off,
 	 * and the firmware signals through the AIC software interrupt instead, as iOS's IRQ 0x8a); completion is polled.
 	 */
+	if (g->gpc && g->sw_irq >= 0 && !g->sw_irq_on) {
+		atomic_set(&g->irq_count, 0);
+		writel(G4P_AIC_SW_BIT, g->aic_sw_clr);	/* nothing stale from an earlier boot */
+		WRITE_ONCE(g->sw_irq_on, true);
+		enable_irq(g->sw_irq);
+	}
 	if (g->irq >= 0 && !g->irq_on && !g->gpc) {
 		atomic_set(&g->irq_count, 0);
 		WRITE_ONCE(g->irq_on, true);	/* before the enable: the handler checks it */
@@ -575,7 +585,7 @@ wait_alive:
 		}
 		if (b->alive)
 			break;
-		if (g->irq_on)	/* the event producer raises the IRQ (GPU-BRINGUP 8.28); poll as fallback */
+		if (g->irq_on || g->sw_irq_on)	/* the event producer raises the IRQ (GPU-BRINGUP 8.28); poll as fallback */
 			wait_event_timeout(g->irq_wq, atomic_read(&g->irq_count) != seen, msecs_to_jiffies(10));
 		else
 			usleep_range(10000, 11000);

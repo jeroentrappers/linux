@@ -40,6 +40,9 @@ struct seq_file;
 
 #define G4P_BRIDGE11_WORDS	32
 
+/* the firmware's software interrupt bit in its AIC SW_SET / SW_CLR word (g4p_fwinit.c config +0x498) */
+#define G4P_AIC_SW_BIT		BIT(10)
+
 /* PMGR MiscACG (XNU _regGroups[kRegGroupMiscACG]); bit 0 = auto clock gating enable */
 #define PMGR_MISC_ACG_EN	BIT(0)
 /* PMGR PLL5 (0x20e005004, optional "gpu-pll" range): bit 30 = locked (brkosebay's T7000_PMGR_PLL5, re/GPU-RECOVERY.md) */
@@ -82,6 +85,13 @@ struct g4p {
 	atomic_t irq_count;
 	wait_queue_head_t irq_wq;
 	bool irq_on;
+	/*
+	 * GPC boot: the firmware's interrupt is the AIC software interrupt it sets itself (config +0x494/+0x498,
+	 * SW_SET word 4 bit 10 = AIC IRQ 0x8a, as iOS); the host clears it in AIC SW_CLR. No RGX access.
+	 */
+	int sw_irq;				/* < 0 if not described */
+	void __iomem *aic_sw_clr;		/* the SW_CLR word of that interrupt */
+	bool sw_irq_on;
 	struct g4p_boot *boot;			/* GPU memory of a META boot; freed after power-off */
 	struct g4p_gfx *gfx;			/* 8.88: C9 graphics harness state of this boot */
 	struct g4p_render *render;		/* 9.09: render submission state of this boot */

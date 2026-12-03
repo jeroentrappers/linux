@@ -20,6 +20,7 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
@@ -45,7 +46,7 @@ module_param(fw_irq, uint, 0444);
 MODULE_PARM_DESC(fw_irq, "AIC IRQ number of the firmware interrupt when the DT has none (bring-up; 0x86 on T7000)");
 
 /* bring-up fallback for images whose GPU node has no interrupts property: map AIC_IRQ fw_irq ourselves */
-static int g4p_irq_from_param(struct device *dev)
+static int g4p_irq_from_param(struct device *dev, unsigned int fw_irq)
 {
 	struct of_phandle_args spec = { .args_count = 3, .args = { 0 /* AIC_IRQ */, fw_irq, IRQ_TYPE_LEVEL_HIGH } };
 	int irq;
@@ -57,9 +58,13 @@ static int g4p_irq_from_param(struct device *dev)
 	of_node_put(spec.np);
 	if (!irq)
 		return -EINVAL;
-	dev_info(dev, "no interrupts in the DT: using AIC IRQ 0x%x (fw_irq) as virq %d\n", fw_irq, irq);
+	dev_info(dev, "no interrupt in the DT: using AIC IRQ 0x%x (module parameter) as virq %d\n", fw_irq, irq);
 	return irq;
 }
+
+static unsigned int sw_irq;
+module_param(sw_irq, uint, 0444);
+MODULE_PARM_DESC(sw_irq, "AIC IRQ number of the firmware's software interrupt when the DT has none (bring-up; 0x8a on T7000, SW_CLR at AIC + 0x4090)");
 
 static bool read_id = true;
 module_param(read_id, bool, 0644);
@@ -284,6 +289,25 @@ static int g4p_power_on_locked(struct g4p *g)
 	dev_info(g->dev, "powered up: Fender ctrl 0x%08x perf 0x%08x next 0x%08x\n",
 		 readl(g->fender + FNDR_CTRL), readl(g->fender + FNDR_PERF_CTL), readl(g->fender + FNDR_PERF_NEXT));
 	return 0;
+}
+
+/*
+ * GPC boot: the firmware's AIC software interrupt (GPU-BRINGUP 1.7, 9.70). Its SW_SET bit stays until the host
+ * clears it in SW_CLR (the AIC driver does not). Memory only after that: the core may be off.
+ */
+static irqreturn_t g4p_sw_irq_handler(int irq, void *data)
+{
+	struct g4p *g = data;
+
+	writel(G4P_AIC_SW_BIT, g->aic_sw_clr);
+	if (!READ_ONCE(g->sw_irq_on))
+		return IRQ_HANDLED;
+	atomic_inc(&g->irq_count);
+	if (g->boot)
+		g4p_boot_irq_rings(g);
+	g4p_drm_irq(g);
+	wake_up(&g->irq_wq);
+	return IRQ_HANDLED;
 }
 
 /* firmware -> host: META slave-port trigger 2 on AIC 0x86 (GPU-BRINGUP 8.28); only enabled while booted */
@@ -799,13 +823,35 @@ static int g4p_probe(struct platform_device *pdev)
 	init_waitqueue_head(&g->irq_wq);
 	g->irq = platform_get_irq_optional(pdev, 0);
 	if (g->irq == -ENXIO && fw_irq)
-		g->irq = g4p_irq_from_param(dev);
+		g->irq = g4p_irq_from_param(dev, fw_irq);
 	if (g->irq >= 0) {
 		ret = devm_request_irq(dev, g->irq, g4p_irq, IRQF_NO_AUTOEN, dev_name(dev), g);
 		if (ret)
 			return dev_err_probe(dev, ret, "irq\n");
 	} else if (g->irq != -ENXIO) {
 		return dev_err_probe(dev, g->irq, "irq\n");
+	}
+
+	/* GPC boot's interrupt: DT interrupt 1 and reg "aic-sw" (the SW_CLR word), or the sw_irq bring-up fallback */
+	g->sw_irq = platform_get_irq_optional(pdev, 1);
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "aic-sw");
+	if (g->sw_irq == -ENXIO && sw_irq) {
+		struct device_node *aic = of_find_compatible_node(NULL, NULL, "apple,aic");
+		struct resource ar;
+
+		g->sw_irq = g4p_irq_from_param(dev, sw_irq);
+		if (aic && !of_address_to_resource(aic, 0, &ar) && !res)
+			g->aic_sw_clr = devm_ioremap(dev, ar.start + 0x4080 + 4 * (sw_irq / 32), 4);
+		of_node_put(aic);
+	}
+	if (res && resource_size(res) == 4)	/* inside the AIC's range, which the irqchip owns: map, do not claim */
+		g->aic_sw_clr = devm_ioremap(dev, res->start, 4);
+	if (g->sw_irq >= 0 && g->aic_sw_clr) {
+		ret = devm_request_irq(dev, g->sw_irq, g4p_sw_irq_handler, IRQF_NO_AUTOEN, "apple-g4p-fw", g);
+		if (ret)
+			return dev_err_probe(dev, ret, "software irq\n");
+	} else {
+		g->sw_irq = -ENXIO;
 	}
 
 	platform_set_drvdata(pdev, g);
