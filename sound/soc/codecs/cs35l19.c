@@ -469,6 +469,7 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	struct device *dev = &client->dev;
 	struct cs35l19 *cs;
 	u8 id[3];
+	const char *was = "not described";
 	int ret, n;
 
 	cs = devm_kzalloc(dev, sizeof(*cs), GFP_KERNEL);
@@ -486,11 +487,22 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	if (IS_ERR(cs->regmap))
 		return PTR_ERR(cs->regmap);
 
-	/* shared by both amps: out of reset, and left there */
+	/*
+	 * Shared by both amps: out of reset, and left there. The line's state
+	 * as the bootloader left it is read first and logged, so a board
+	 * whose amp is new to Linux shows whether it came up held in reset.
+	 */
 	cs->reset = devm_gpiod_get_optional(dev, "reset",
-					    GPIOD_OUT_LOW | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
+					    GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
 	if (IS_ERR(cs->reset))
 		return dev_err_probe(dev, PTR_ERR(cs->reset), "reset GPIO\n");
+	if (cs->reset) {
+		ret = gpiod_get_value_cansleep(cs->reset);
+		was = ret < 0 ? "unreadable" : ret ? "held" : "released";
+		ret = gpiod_direction_output(cs->reset, 0);
+		if (ret)
+			return dev_err_probe(dev, ret, "reset GPIO\n");
+	}
 	cs->keepalive = devm_gpiod_get_optional(dev, "cirrus,keepalive",
 						GPIOD_OUT_LOW);
 	if (IS_ERR(cs->keepalive))
@@ -517,7 +529,8 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	ret = regmap_read(cs->regmap, CS35L19_REV_ID, &cs->rev);
 	if (ret)
 		return ret;
-	dev_info(dev, "CS35L%s revision %02x\n", id[1] == 0xa2 ? "21" : "19", cs->rev);
+	dev_info(dev, "CS35L%s revision %02x, reset was %s\n",
+		 id[1] == 0xa2 ? "21" : "19", cs->rev, was);
 
 	return devm_snd_soc_register_component(dev, &cs35l19_component,
 					       &cs35l19_dai, 1);
