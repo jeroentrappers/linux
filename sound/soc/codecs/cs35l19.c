@@ -471,6 +471,7 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	u8 id[3];
 	const char *was = "not described";
 	int ret, n;
+	s32 db;
 
 	cs = devm_kzalloc(dev, sizeof(*cs), GFP_KERNEL);
 	if (!cs)
@@ -531,6 +532,21 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 		return ret;
 	dev_info(dev, "CS35L%s revision %02x, reset was %s\n",
 		 id[1] == 0xa2 ? "21" : "19", cs->rev, was);
+
+	/*
+	 * DIG_VOL comes out of reset at 0 dB. An amp that shares its link
+	 * with another one (the Taptic Engine's, on the loudspeaker's link)
+	 * plays whatever lands in its slot as soon as the link runs, so its
+	 * board may have it start lower; the control takes it from there.
+	 */
+	if (!of_property_read_s32(dev->of_node, "cirrus,initial-volume-db", &db)) {
+		if (db < -102 || db > 0)
+			return dev_err_probe(dev, -EINVAL,
+					     "initial volume %d dB out of range\n", db);
+		ret = regmap_write(cs->regmap, CS35L19_DIG_VOL, (0x100 + 2 * db) & 0xff);
+		if (ret)
+			return ret;
+	}
 
 	return devm_snd_soc_register_component(dev, &cs35l19_component,
 					       &cs35l19_dai, 1);
