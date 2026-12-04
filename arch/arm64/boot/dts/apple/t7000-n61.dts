@@ -515,7 +515,7 @@
 		soc0-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
-			thermal-sensors = <&die_temp 0>;
+			thermal-sensors = <&pmgr_temp 0>;
 
 			trips {
 				soc0_gpu: gpu-passive {
@@ -543,7 +543,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&soc0_cpu>;
-					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 				map1 {
 					trip = <&soc0_gpu>;
@@ -555,7 +556,7 @@
 		soc1-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
-			thermal-sensors = <&die_temp 1>;
+			thermal-sensors = <&pmgr_temp 1>;
 
 			trips {
 				soc1_gpu: gpu-passive {
@@ -583,7 +584,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&soc1_cpu>;
-					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 				map1 {
 					trip = <&soc1_gpu>;
@@ -595,7 +597,7 @@
 		cpu-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
-			thermal-sensors = <&die_temp 4>;
+			thermal-sensors = <&tcc_temp 2>;
 
 			trips {
 				cpu_alert: cpu-passive {
@@ -618,7 +620,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu_alert>;
-					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
