@@ -1501,6 +1501,43 @@ static const struct s8000_mca_hw s8000_tdm_mca_hw = {
 };
 
 /*
+ * The same link with the Taptic Engine's CS35L19 on it as well: in iOS the
+ * actuator amplifier reads slot 0 of this frame (ADT mca1/audio-actuator,
+ * TX slot mask 0x1), fed by MCA1 on the same pad, and the speaker slot 1.
+ * Linux drives the frame from MCA2 alone, so MCA2 carries both: PCM
+ * channel 0 is slot 0 (actuator), channel 1 slot 1 (speaker). Clocks,
+ * frame and SmartIO words are unchanged. The TX FIFO threshold follows
+ * the channel count (mca_tx_depth: 48 samples instead of 24, capped by
+ * the FIFO size the MCA reports), and the SmartIO depth of two channels
+ * (192 bytes a millisecond) is clamped to the shim's 0x60-byte FIFO, as
+ * one channel's already fills it. The -12 dB cap stays, on both
+ * channels: it bounds the actuator as well as the speaker.
+ */
+static const struct s8000_mca_hw s8000_tdm2_mca_hw = {
+	.version = 4,
+	.regs = &mca_v4_regs,
+	.clock_provider = true,
+	.dai_format = SND_SOC_DAIFMT_DSP_A,
+	.channels = 2,
+	.slots = 8,
+	.tx_slots = 0x3,
+	.tx_cfg = 0x133,
+	.rx_cfg = 0x137,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.frame_flags = MCA_FRAME_POL,
+	.sync_bits = 16,
+	.stream_irqs = MCA_IRQ_FRAME_ERROR,
+	.attenuation = 4,
+	.mclk_ctl = 0x58,
+	.mclk_rate = 12000000,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0x60,
+	.sio_trigger = 0x30,
+};
+
+/*
  * J71b MCA2 TX: iPadOS 17.7.11 audio-speaker iisConfig and dma-channels, not
  * the A9 MCA0 values. Slots 0-3 carry the four amplifiers; which speaker sits
  * in which slot is not in the ADT. FRAME has no bits 6:2 set and the IRQ mask
@@ -1687,6 +1724,7 @@ static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,s8000-mca", .data = &s8000_mca_hw },
 	{ .compatible = "apple,s8000-mca-codec", .data = &s8000_codec_mca_hw },
 	{ .compatible = "apple,s8000-mca-tdm", .data = &s8000_tdm_mca_hw },
+	{ .compatible = "apple,s8000-mca-tdm2", .data = &s8000_tdm2_mca_hw },
 	{ .compatible = "apple,t7001-mca", .data = &t7001_mca_hw },
 	{ .compatible = "apple,t8011-mca", .data = &t8011_mca_hw },
 	{ .compatible = "apple,t8010-mca", .data = &t8010_mca_hw },
