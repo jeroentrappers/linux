@@ -14,7 +14,7 @@ description: |
   the CS35L33 with Apple's power-on sequence. The CS35L21 is driven the
   same way. Apple's iPad minis use two on one I2C bus, sharing one reset
   line and one TDM link; the iPhone 6s and 6s Plus use one for the
-  loudspeaker. Each amplifier is one node and reads the slot its graph
+  loudspeaker, and the iPhone 6s a second one for the Taptic Engine. Each amplifier is one node and reads the slot its graph
   endpoint gives it. An amplifier whose endpoint is the bit and frame
   clock provider drives the frame, from the MCLK it is given.
 
@@ -51,6 +51,15 @@ properties:
     maxItems: 20
     description:
       The "speaker-config" record of the amplifier in Apple's device tree.
+
+  cirrus,initial-volume-db:
+    minimum: -102
+    maximum: 0
+    description:
+      Digital volume the amplifier starts at, in dB, instead of its reset
+      value of 0 dB. For an amplifier that shares its TDM link with
+      another one and so plays its slot whenever the link runs, such as
+      the iPhone 6s Taptic Engine's on the loudspeaker's link.
 
   '#sound-dai-cells':
     const: 0
