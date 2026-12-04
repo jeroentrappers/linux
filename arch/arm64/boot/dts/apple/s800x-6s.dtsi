@@ -227,8 +227,10 @@
 	 * pad 2, speaker in slot 1 of 8 x 16 bit (ADT mca2/audio-speaker). iOS
 	 * clocks this link from the CS42L71 codec, which has no driver yet;
 	 * here MCA2 provides the clocks and the codec's port stays untouched.
+	 * The iPhone 6s replaces this card with one that also carries its
+	 * Taptic Engine (s800x-n71.dtsi).
 	 */
-	sound-speaker {
+	speaker_card: sound-speaker {
 		compatible = "simple-audio-card";
 		simple-audio-card,name = "iPhone Speaker";
 		simple-audio-card,format = "dsp_a";
@@ -261,8 +263,8 @@
 	 * ADT i2c1/audio-speaker: audio-control,cs35l19 @0x40, reset AP GPIO
 	 * 70 (0x46), interrupt AP GPIO 68 (unused). speaker-config is the
 	 * IPSW device tree's 20-byte record, the same in the 6s and 6s Plus
-	 * (iOS 15.8.8); iBoot may adjust it per unit. The Taptic Engine's
-	 * CS35L19 (@0x41, reset 116) is left alone.
+	 * (iOS 15.8.8); iBoot may adjust it per unit. The iPhone 6s's Taptic
+	 * Engine amplifier (@0x41) is described in s800x-n71.dtsi.
 	 */
 	speaker_amp: amplifier@40 {
 		compatible = "cirrus,cs35l19";
