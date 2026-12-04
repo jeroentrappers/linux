@@ -2189,12 +2189,18 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 	if (pm->built == s->gen && pm->blocks >= blocks)
 		return 0;
 	if (pm->blocks < blocks) {
-		if (WARN_ON_ONCE(pm->shared))
-			return -EINVAL;
 		if (!pm->next_pool || pm->next_blocks < blocks)
 			return -ENOMEM;
-		/* This set is idle. Its previous pool can now be retired. */
-		if (pm->pool) {
+		/*
+		 * This set is idle. Its previous pool can now be retired; a
+		 * shared one stays with the other VMs' sets of its index.
+		 */
+		if (pm->pool && pm->shared) {
+			if (s->pm_shared[idx].user == pm)
+				s->pm_shared[idx].user = NULL;
+			pvr_gem_object_put(pm->pool);
+			pm->shared = false;
+		} else if (pm->pool) {
 			atomic64_sub(pvr_gem_object_size(pm->pool), &s->pm_pool_bytes);
 			pvr_gem_object_vunmap(pm->pool);
 			pvr_gem_object_put(pm->pool);
@@ -2807,12 +2813,12 @@ static void s8003_pm_feedback(struct pvr_apple *apple, struct s8003_vm *vm)
 		wmb();
 		vm->fb_at = now;
 		/* Not from this pool: ignored */
-		if (high > pm->blocks * 32 || margin > S8003_PM_BLOCKS_SHARED * 32)
+		if (high > pm->blocks * 32 || margin > S8003_PM_BLOCKS_CAP * 32)
 			continue;
 		target = DIV_ROUND_UP(max(3 * high, 32 + margin), 32);
 		if (target <= pm->blocks && request)
 			target = pm->blocks + request;
-		target = min(target, S8003_PM_BLOCKS_SHARED);
+		target = min(target, S8003_PM_BLOCKS_CAP);
 		if (target <= max(vm->fb_blocks, pm->blocks))
 			continue;
 		vm->fb_blocks = target;
@@ -2858,9 +2864,9 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   READ_ONCE(s->gpu_jobs[0]), READ_ONCE(s->gpu_jobs[1]),
 		   READ_ONCE(s->gpu_zero[0]), READ_ONCE(s->gpu_zero[1]));
 	mutex_lock(&apple->submit_lock);
-	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
+	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks, up to %u) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
-		   S8003_PM_BLOCKS_SHARED,
+		   S8003_PM_BLOCKS_SHARED, S8003_PM_BLOCKS_CAP,
 		   atomic64_read(&s->pm_guard_waits));
 	xa_for_each(&s->vms, index, vm) {
 		for (i = 0; i < ARRAY_SIZE(vm->pm); i++) {
@@ -2932,6 +2938,18 @@ out:
 	return err;
 }
 
+/*
+ * The pool a scene asks for before the firmware said anything: as many
+ * blocks as userspace's free list has 4 KiB pages, and enough for the
+ * target, at most the shared pool. Only the firmware's feedback grows a pool
+ * past it, as Apple's kext starts every pool small and grows it from there.
+ */
+static u32 s8003_pm_blocks_first(const struct pvr_hwrt_dataset *hwrt, const struct s8003_rt *rt)
+{
+	return min_t(u32, max(DIV_ROUND_UP(hwrt->free_lists[0]->initial_num_pages, 32),
+			      DIV_ROUND_UP(50 + rt->tiles, 32)), S8003_PM_BLOCKS_SHARED);
+}
+
 static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
@@ -2948,13 +2966,15 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 	err = s8003_rt_derive(job->hwrt->hwrt_dataset, &rt);
 	if (err)
 		return err;
-	blocks = min_t(u32, max(DIV_ROUND_UP(job->hwrt->hwrt_dataset->free_lists[0]->initial_num_pages, 32),
-			       DIV_ROUND_UP(50 + rt.tiles, 32)), S8003_PM_BLOCKS_SHARED);
+	blocks = s8003_pm_blocks_first(job->hwrt->hwrt_dataset, &rt);
 	mutex_lock(&vm->prepare_lock);
 	mutex_lock(&apple->submit_lock);
 	s8003_vm_reserve_sets(apple, vm->vm_ctx);
-	/* The firmware's feedback (s8003_pm_feedback()) is a floor for the next pool. */
-	blocks = max(blocks, min(vm->fb_blocks, S8003_PM_BLOCKS_SHARED));
+	/*
+	 * The firmware's feedback (s8003_pm_feedback()) is a floor for the
+	 * next pool: past the shared pool, the set gets one of its own.
+	 */
+	blocks = max(blocks, min(vm->fb_blocks, S8003_PM_BLOCKS_CAP));
 	mutex_unlock(&apple->submit_lock);
 	if (vm->pm[0].set < 0) {
 		err = -ENOMEM;
@@ -3011,11 +3031,6 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 			mutex_unlock(&apple->submit_lock);
 			continue;
 		}
-		if (pm->shared) {
-			s8003_pm_mark_ready(s, pm);
-			mutex_unlock(&apple->submit_lock);
-			continue;
-		}
 		need_pool = max(pm->blocks, pm->next_blocks) < blocks;
 		if (!need_pool)
 			s8003_pm_mark_ready(s, pm);
@@ -3024,18 +3039,23 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 			continue;
 		obj = pvr_gem_object_create(apple->pvr_dev, (size_t)blocks * S8003_PM_BLOCK_SIZE,
 					   PVR_BO_FW_FLAGS_DEVICE_CACHED);
-		if (IS_ERR(obj)) {
-			err = PTR_ERR(obj);
-			goto out;
-		}
-		atomic64_add(pvr_gem_object_size(obj), &s->pm_pool_bytes);
-		map = pvr_gem_object_vmap(obj);
+		map = IS_ERR(obj) ? ERR_CAST(obj) : pvr_gem_object_vmap(obj);
 		if (IS_ERR(map)) {
 			err = PTR_ERR(map);
-			atomic64_sub(pvr_gem_object_size(obj), &s->pm_pool_bytes);
-			pvr_gem_object_put(obj);
-			goto out;
+			if (!IS_ERR(obj))
+				pvr_gem_object_put(obj);
+			/* Growing is a hint: a set with a pool goes on with it */
+			if (!pm->pool)
+				goto out;
+			dev_warn_ratelimited(apple_dev(apple),
+					     "PM pool of %u blocks not allocated (%d): staying at %u\n",
+					     blocks, err, max(pm->blocks, pm->next_blocks));
+			mutex_lock(&apple->submit_lock);
+			s8003_pm_mark_ready(s, pm);
+			mutex_unlock(&apple->submit_lock);
+			continue;
 		}
+		atomic64_add(pvr_gem_object_size(obj), &s->pm_pool_bytes);
 		mutex_lock(&apple->submit_lock);
 		if (pm->next_pool) {
 			atomic64_sub(pvr_gem_object_size(pm->next_pool), &s->pm_pool_bytes);
@@ -3135,14 +3155,13 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	 * here, between scenes, once it is ready.
 	 */
 	s8003_pm_feedback(apple, vm);
-	/* As many 128 KiB blocks as the free list has 4 KiB pages, and enough for the target */
-	blocks = max(DIV_ROUND_UP(hwrt->free_lists[0]->initial_num_pages, 32),
-		     DIV_ROUND_UP(50 + rt.tiles, 32));
-	blocks = max(blocks, min(vm->fb_blocks, max(pm->blocks, pm->next_blocks)));
+	/* The feedback's pool once s8003_prepare_job() made it */
+	blocks = max(s8003_pm_blocks_first(hwrt, &rt),
+		     min(vm->fb_blocks, max(pm->blocks, pm->next_blocks)));
 	/* Before the build, which may make the set anew */
-	pm_record = !s8003_pm_clean(apple, pm, min(blocks, S8003_PM_BLOCKS_SHARED));
+	pm_record = !s8003_pm_clean(apple, pm, blocks);
 	pm->clean = false;
-	err = s8003_pm_build(apple, vm, pm, min(blocks, S8003_PM_BLOCKS_SHARED));
+	err = s8003_pm_build(apple, vm, pm, blocks);
 	if (err)
 		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_PM,
 					  "PM pool build failed");
