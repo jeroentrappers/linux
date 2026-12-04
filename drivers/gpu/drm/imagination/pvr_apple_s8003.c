@@ -139,19 +139,39 @@
 #define S8003_CU_CHANNEL		0x5b000
 
 /*
- * The parameter manager's sets, behind the shared memory: three pages each
- * (control words with the scene's record at S8003_PM_RECORD, block list, free
- * list). As many as fit below the 3 MiB the firmware is told at
- * platform+0x77c; his driver had eight there.
+ * The parameter manager's sets: per set a page of control words with the
+ * scene's record at S8003_PM_RECORD, the block list, and the free list, the
+ * last two sized for a pool of S8003_PM_BLOCKS_CAP blocks, as Apple's kext
+ * sizes its free list for the most a pool may grow to rather than for the
+ * pool it starts with. On 16 KiB pages the block list's first page holds its
+ * header and 451 entries of 0x24 bytes, each further page 455; the free list
+ * takes four bytes per 4 KiB page of the pool. A pool starts at S8003_PM_BLOCKS_SHARED
+ * blocks (s8003_pm_shared_get()).
  */
 #define S8003_PM_SETS			12
-#define S8003_PM_SET_SIZE		(3 * PVR_DEVICE_PAGE_SIZE)
+#define S8003_PM_BLOCK_SIZE		SZ_128K	/* eight pages of the pool */
+#define S8003_PM_BLOCKS_CAP		512u	/* 64 MiB: what a set's lists hold */
+#define S8003_PM_BLOCKS_SHARED		128u	/* 16 MiB: the pools VMs share */
+#define S8003_PM_ENTRY			0x24	/* a block's link word and eight page numbers */
+#define S8003_PM_LIST_HEADER		0x80
+/* No entry runs across a page's end: each page loses less than an entry */
+#define S8003_PM_LIST_PAGES		\
+	DIV_ROUND_UP(S8003_PM_LIST_HEADER + S8003_PM_BLOCKS_CAP * S8003_PM_ENTRY, \
+		     PVR_DEVICE_PAGE_SIZE - S8003_PM_ENTRY)
+#define S8003_PM_FREE_PAGES		\
+	DIV_ROUND_UP(S8003_PM_BLOCKS_CAP * 32 * 4, PVR_DEVICE_PAGE_SIZE)
+#define S8003_PM_LIST_PAGE		1	/* of the set */
+#define S8003_PM_FREE_PAGE		(S8003_PM_LIST_PAGE + S8003_PM_LIST_PAGES)
+#define S8003_PM_SET_SIZE		\
+	((1 + S8003_PM_LIST_PAGES + S8003_PM_FREE_PAGES) * PVR_DEVICE_PAGE_SIZE)
+/*
+ * Without the Apple layout's root channels the sets would sit behind the
+ * shared memory; no variant without them has PM sets of this kind.
+ */
 #define S8003_PM_SETS_VA		(S8003_SHARED_VA + S8003_SHARED_SIZE)
 /* The PM sets in the Apple layout (pvr_apple_s8003_init()): in META's uncached window */
 #define S8003_PM_SETS_ROOT_VA		(S8003_ROOT_VA + SZ_1M)
 #define S8003_PM_RECORD			0x80
-#define S8003_PM_BLOCK_SIZE		SZ_128K	/* eight pages of the pool */
-#define S8003_PM_BLOCKS_MAX		128u	/* what one page of free list holds */
 /*
  * The PM's own tables for a set (macrotile array 0x80 bytes, MList 0x10000,
  * VHEAP 0x600), in the VM that uses the set, below the userspace heaps.
@@ -525,6 +545,7 @@ struct pvr_apple_s8003 {
 	 */
 	u32 set_geom[S8003_PM_SETS];
 	u32 set_frag[S8003_PM_SETS];
+	u32 set_blocks[S8003_PM_SETS];	/* the pool each set was last built for */
 	unsigned long wb_sets;
 	struct s8003_vm *pm_last, *pm_prev; /* last two scenes for cache-line reads */
 	u64 gpu_ticks[2], gpu_jobs[2], gpu_zero[2]; /* retired TA/3D phase times */
@@ -1074,6 +1095,9 @@ static int s8003_map(struct pvr_apple *apple)
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	int err;
 
+	/* The PM sets stay in META's uncached window (s8003_meta_addr()) */
+	BUILD_BUG_ON(S8003_PM_SETS_ROOT_VA + S8003_PM_SETS * S8003_PM_SET_SIZE >
+		     S8003_ROOT_VA + SZ_16M);
 	err = s8003_mem_init(apple, &s->fw, S8003_IMAGE_VA, S8003_IMAGE_SIZE,
 			     DRM_PVR_BO_PM_FW_PROTECT);
 	if (!err)
@@ -1519,6 +1543,26 @@ static u32 pvr_apple_s8003_engine_done(struct pvr_apple *apple, enum pvr_apple_e
  * job not done yet, and those of the VMs whose scenes it handled last and
  * the one before, whose free lists the PM writes back when a later job runs.
  */
+/*
+ * Where block @j's entry is in a set's block list, from the list's start:
+ * after the header on its first page, then from the top of each further
+ * page, no entry across a page's end. For @j == the number of blocks, the
+ * end of the entries in use.
+ */
+static u32 s8003_pm_entry(u32 j)
+{
+	const u32 first = (PVR_DEVICE_PAGE_SIZE - S8003_PM_LIST_HEADER) / S8003_PM_ENTRY;
+	const u32 per_page = PVR_DEVICE_PAGE_SIZE / S8003_PM_ENTRY;
+
+	BUILD_BUG_ON(S8003_PM_BLOCKS_CAP > (PVR_DEVICE_PAGE_SIZE - S8003_PM_LIST_HEADER) /
+		     S8003_PM_ENTRY + (S8003_PM_LIST_PAGES - 1) *
+		     (PVR_DEVICE_PAGE_SIZE / S8003_PM_ENTRY));
+	if (j < first)
+		return S8003_PM_LIST_HEADER + j * S8003_PM_ENTRY;
+	j -= first;
+	return (1 + j / per_page) * PVR_DEVICE_PAGE_SIZE + j % per_page * S8003_PM_ENTRY;
+}
+
 static unsigned long s8003_live_sets(struct pvr_apple_s8003 *s)
 {
 	u32 geom = pvr_apple_s8003_engine_done(s->apple, APPLE_ENGINE_GEOM);
@@ -1545,19 +1589,37 @@ static unsigned long s8003_live_sets(struct pvr_apple_s8003 *s)
  * reading only those cut the time of the reads by a quarter to a third on
  * the G5P driver, with no slower phase.
  */
+static void s8003_touch_range(const u8 *p, u32 size)
+{
+	u32 at;
+
+	for (at = 0; at < size; at += 64)
+		(void)READ_ONCE(*(const u32 *)(p + at));
+}
+
+/*
+ * Of a live set, the control page and the parts of its lists its pool fills:
+ * a set's lists are sized for the largest pool, most of them unused.
+ */
 static u32 s8003_touch(struct pvr_apple_s8003 *s)
 {
 	unsigned long set, live = s8003_live_sets(s);
-	u32 at;
+	u32 lines = (S8003_ROOT_SIZE + S8003_SHARED_SIZE) / 64;
 
-	for (at = 0; at < S8003_ROOT_SIZE; at += 64)
-		(void)READ_ONCE(*(const u32 *)(s->root.map + at));
-	for (at = 0; at < S8003_SHARED_SIZE; at += 64)
-		(void)READ_ONCE(*(const u32 *)(s->shared.map + at));
-	for_each_set_bit(set, &live, S8003_PM_SETS)
-		for (at = 0; at < S8003_PM_SET_SIZE; at += 64)
-			(void)READ_ONCE(*(const u32 *)(s->pmsets.map + set * S8003_PM_SET_SIZE + at));
-	return (S8003_ROOT_SIZE + S8003_SHARED_SIZE + hweight_long(live) * S8003_PM_SET_SIZE) / 64;
+	s8003_touch_range(s->root.map, S8003_ROOT_SIZE);
+	s8003_touch_range(s->shared.map, S8003_SHARED_SIZE);
+	for_each_set_bit(set, &live, S8003_PM_SETS) {
+		const u8 *control = s->pmsets.map + set * S8003_PM_SET_SIZE;
+		u32 blocks = min(READ_ONCE(s->set_blocks[set]), S8003_PM_BLOCKS_CAP);
+		u32 list = s8003_pm_entry(blocks), free = blocks * 32 * 4;
+
+		s8003_touch_range(control, PVR_DEVICE_PAGE_SIZE);
+		s8003_touch_range(control + S8003_PM_LIST_PAGE * PVR_DEVICE_PAGE_SIZE, list);
+		s8003_touch_range(control + S8003_PM_FREE_PAGE * PVR_DEVICE_PAGE_SIZE, free);
+		lines += DIV_ROUND_UP(PVR_DEVICE_PAGE_SIZE, 64) + DIV_ROUND_UP(list, 64) +
+			 DIV_ROUND_UP(free, 64);
+	}
+	return lines;
 }
 
 static unsigned long s8003_vm_sets(const struct s8003_vm *vm)
@@ -2064,6 +2126,10 @@ static u64 s8003_pm_aux_va(const struct s8003_pm *pm)
  * record names the PM's own tables (their GPU addresses in the VM) and is
  * otherwise empty. The pool is not rewritten between jobs: each geometry
  * job's command has the firmware rebuild the free list from the block list.
+ *
+ * The control words give the free list's buffer as Apple's kext does: its
+ * address (+0x14) and its size for the largest pool (+0x1c), not the size
+ * of the pages the pool has now (+0x20).
  */
 static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s8003_pm *pm,
 			  u32 blocks)
@@ -2077,6 +2143,8 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 
 	if (!pm->aux || !pm->aux_map)
 		return -ENOMEM;
+	if (WARN_ON_ONCE(max(blocks, pm->blocks) > S8003_PM_BLOCKS_CAP))
+		return -EINVAL;
 	if (pm->built == s->gen && pm->blocks >= blocks)
 		return 0;
 	if (pm->blocks < blocks) {
@@ -2110,13 +2178,13 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 	dma_sync_sgtable_for_device(apple_dev(apple), pm->aux->base.sgt, DMA_BIDIRECTIONAL);
 
 	control = s->pmsets.map + pm->set * S8003_PM_SET_SIZE;
-	list = control + PVR_DEVICE_PAGE_SIZE;
-	free = list + PVR_DEVICE_PAGE_SIZE;
-	list_va = s8003_pm_set_va(s, pm, 1);
+	list = control + S8003_PM_LIST_PAGE * PVR_DEVICE_PAGE_SIZE;
+	free = control + S8003_PM_FREE_PAGE * PVR_DEVICE_PAGE_SIZE;
+	list_va = s8003_pm_set_va(s, pm, S8003_PM_LIST_PAGE);
 	aux_va = s8003_pm_aux_va(pm);
 	memset(control, 0, S8003_PM_SET_SIZE);
 	for (j = 0; j < pm->blocks; j++) {
-		u32 at = 0x80 + j * 0x24;
+		u32 at = s8003_pm_entry(j);
 
 		put32(list + at, previous);
 		for (k = 0; k < 8; k++) {
@@ -2136,8 +2204,8 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 	}
 	put32(list + 0x60, 1);
 	put32(control + 0x10, previous);
-	put64(control + 0x14, s8003_pm_set_va(s, pm, 2));
-	put32(control + 0x1c, pm->blocks * 32 * 4);
+	put64(control + 0x14, s8003_pm_set_va(s, pm, S8003_PM_FREE_PAGE));
+	put32(control + 0x1c, S8003_PM_BLOCKS_CAP * 32 * 4);
 	put32(control + 0x20, pm->blocks * 32);
 	put32(control + 0x24, pm->blocks * 32 - 1);
 	put32(control + 0x34, PVR_DEVICE_PAGE_SIZE);
@@ -2151,6 +2219,7 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 	put64(record + 0xb0, aux_va + 0x80 + 0x10000);
 	put32(record + 0xb8, s8003_meta_addr(list_va + 0x40));
 	wmb();
+	WRITE_ONCE(s->set_blocks[pm->set], pm->blocks);
 	pm->built = s->gen;
 	return 0;
 }
@@ -2682,7 +2751,8 @@ static void s8003_pm_feedback(struct pvr_apple *apple, struct s8003_vm *vm)
 
 		if (pm->set < 0 || pm->built != s->gen || !s8003_pm_idle(apple, pm))
 			continue;
-		list = s->pmsets.map + pm->set * S8003_PM_SET_SIZE + PVR_DEVICE_PAGE_SIZE;
+		list = s->pmsets.map + pm->set * S8003_PM_SET_SIZE +
+		       S8003_PM_LIST_PAGE * PVR_DEVICE_PAGE_SIZE;
 		if (get32(list + S8003_PM_FEEDBACK_TAKEN) == 1)
 			continue;
 		rmb();	/* the flag before the words it covers */
@@ -2696,12 +2766,12 @@ static void s8003_pm_feedback(struct pvr_apple *apple, struct s8003_vm *vm)
 		wmb();
 		vm->fb_at = now;
 		/* Not from this pool: ignored */
-		if (high > pm->blocks * 32 || margin > S8003_PM_BLOCKS_MAX * 32)
+		if (high > pm->blocks * 32 || margin > S8003_PM_BLOCKS_SHARED * 32)
 			continue;
 		target = DIV_ROUND_UP(max(3 * high, 32 + margin), 32);
 		if (target <= pm->blocks && request)
 			target = pm->blocks + request;
-		target = min(target, S8003_PM_BLOCKS_MAX);
+		target = min(target, S8003_PM_BLOCKS_SHARED);
 		if (target <= max(vm->fb_blocks, pm->blocks))
 			continue;
 		vm->fb_blocks = target;
@@ -2749,7 +2819,7 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
-		   S8003_PM_BLOCKS_MAX,
+		   S8003_PM_BLOCKS_SHARED,
 		   atomic64_read(&s->pm_guard_waits));
 	xa_for_each(&s->vms, index, vm) {
 		for (i = 0; i < ARRAY_SIZE(vm->pm); i++) {
@@ -2799,7 +2869,7 @@ static int s8003_pm_shared_get(struct pvr_apple *apple, unsigned int i)
 	if (s->pm_shared[i].obj)
 		goto out;
 	obj = pvr_gem_object_create(apple->pvr_dev,
-				    S8003_PM_BLOCKS_MAX * S8003_PM_BLOCK_SIZE,
+				    S8003_PM_BLOCKS_SHARED * S8003_PM_BLOCK_SIZE,
 				    PVR_BO_FW_FLAGS_DEVICE_CACHED);
 	if (IS_ERR(obj)) {
 		err = PTR_ERR(obj);
@@ -2838,12 +2908,12 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 	if (err)
 		return err;
 	blocks = min_t(u32, max(DIV_ROUND_UP(job->hwrt->hwrt_dataset->free_lists[0]->initial_num_pages, 32),
-			       DIV_ROUND_UP(50 + rt.tiles, 32)), S8003_PM_BLOCKS_MAX);
+			       DIV_ROUND_UP(50 + rt.tiles, 32)), S8003_PM_BLOCKS_SHARED);
 	mutex_lock(&vm->prepare_lock);
 	mutex_lock(&apple->submit_lock);
 	s8003_vm_reserve_sets(apple, vm->vm_ctx);
 	/* The firmware's feedback (s8003_pm_feedback()) is a floor for the next pool. */
-	blocks = max(blocks, min(vm->fb_blocks, S8003_PM_BLOCKS_MAX));
+	blocks = max(blocks, min(vm->fb_blocks, S8003_PM_BLOCKS_SHARED));
 	mutex_unlock(&apple->submit_lock);
 	if (vm->pm[0].set < 0) {
 		err = -ENOMEM;
@@ -2892,7 +2962,7 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 				pvr_gem_object_get(s->pm_shared[i].obj);
 				pm->pool = s->pm_shared[i].obj;
 				pm->pool_map = s->pm_shared[i].map;
-				pm->blocks = S8003_PM_BLOCKS_MAX;
+				pm->blocks = S8003_PM_BLOCKS_SHARED;
 				pm->shared = true;
 				pm->built = 0;
 			}
@@ -3029,9 +3099,9 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 		     DIV_ROUND_UP(50 + rt.tiles, 32));
 	blocks = max(blocks, min(vm->fb_blocks, max(pm->blocks, pm->next_blocks)));
 	/* Before the build, which may make the set anew */
-	pm_record = !s8003_pm_clean(apple, pm, min(blocks, S8003_PM_BLOCKS_MAX));
+	pm_record = !s8003_pm_clean(apple, pm, min(blocks, S8003_PM_BLOCKS_SHARED));
 	pm->clean = false;
-	err = s8003_pm_build(apple, vm, pm, min(blocks, S8003_PM_BLOCKS_MAX));
+	err = s8003_pm_build(apple, vm, pm, min(blocks, S8003_PM_BLOCKS_SHARED));
 	if (err)
 		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_PM,
 					  "PM pool build failed");
