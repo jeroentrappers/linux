@@ -235,6 +235,15 @@ enum {
 /* Events: the first word */
 #define S8003_EVENT_ALIVE		0
 #define S8003_EVENT_STAMP		1
+/*
+ * The A9's parameter manager: a scene's pool ran out and the firmware stalls
+ * the geometry job until the host adds blocks (the PM's id at +8, as the
+ * job's command gives it, and two words to hand back at +4 and +0xc); or a
+ * job killed, among them a render the firmware could not finish within the
+ * pool ("Memless Render Failed" in Apple's kext).
+ */
+#define S8003_EVENT_PM_GROW		7
+#define S8003_EVENT_PM_KILL		8
 
 /* The device-control command that carries nothing, and the ring's doorbell */
 #define S8003_DC_NONE			8
@@ -2097,6 +2106,28 @@ static void pvr_apple_s8003_vm_fini(struct pvr_apple *apple, struct pvr_vm_conte
 		s->v->vm_unmap(apple, vm_ctx);
 	atomic_dec(&s->vms_live);
 	kfree(vm);
+}
+
+/*
+ * The A9's PM events. Apple's kext answers a grow request from a work loop:
+ * up to ten new blocks linked after the pool's last one, then a firmware
+ * command naming them. This driver has no such command yet (TODO), so a
+ * scene that outgrows its pool cannot go on: like any fault event, the
+ * request ends the waits and faults the oldest unfinished job at once
+ * (s8003_drain()), which resets the GPU, instead of leaving the geometry job
+ * stalled until its timeout.
+ */
+static void s8003_event_fault(struct pvr_apple *apple, const u8 *e)
+{
+	u32 type = get_unaligned_le32(e);
+
+	if (type == S8003_EVENT_PM_GROW)
+		dev_err(apple_dev(apple),
+			"PM %u out of pool: the firmware asks to grow it mid-scene, not supported; failing the job\n",
+			get_unaligned_le32(e + 8));
+	else if (type == S8003_EVENT_PM_KILL)
+		dev_err(apple_dev(apple),
+			"firmware killed a job (a render out of PM pool, or a DM kill); failing it\n");
 }
 
 /* A VM's PM sets go with it */
@@ -6843,6 +6874,7 @@ static const struct s8003_variant s8003_variant_a9 = {
 	.submit_frag = s8003_submit_frag,
 	.submit_compute = s8003_submit_compute,
 	.report_hang = s8003_report_hang,
+	.event_fault = s8003_event_fault,
 };
 
 /* The A8: its own sizes and boot; its jobs as the A9's where the firmware takes them the same way */
