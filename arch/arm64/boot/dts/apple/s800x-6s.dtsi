@@ -289,6 +289,15 @@
 	power-domains = <&ps_disp0 &ps_mipi_dsi>;
 };
 
+/*
+ * The backlight goes off and on with the pipe. It does not hold up the pipe's
+ * probe: the driver looks it up when the pipe is next enabled or disabled.
+ */
+&disp0 {
+	backlight = <&dwi_bl>;
+	post-init-providers = <&dwi_bl>;
+};
+
 &i2c0 {
 	status = "okay";
 
