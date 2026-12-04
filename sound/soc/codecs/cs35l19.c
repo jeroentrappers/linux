@@ -54,6 +54,9 @@
 #define CS35L19_AMP_CTL		0x12
 #define CS35L19_INT_STATUS_1	0x15
 #define CS35L19_INT_STATUS_2	0x16
+#define CS35L19_DIAG_LOCK	0x17	/* 0x5a opens CS35L19_DIAG_CTL */
+#define  CS35L19_DIAG_KEY	0x5a
+#define CS35L19_DIAG_CTL	0x18
 #define CS35L19_INT_OTE		BIT(0)	/* INT_STATUS_1: over-temperature shutdown */
 #define CS35L19_INT_OTW		BIT(1)	/* over-temperature warning */
 #define CS35L19_INT_AMP_SHORT	BIT(2)	/* output short shutdown */
@@ -88,6 +91,7 @@ struct cs35l19 {
 	bool faulted;			/* OTE or AMP_SHORT seen: amp held off */
 	unsigned int fault_vol;		/* DIG_VOL before the fault mute */
 	u8 cfg[CS35L19_CFG_LEN];
+	bool cfg_from_dt;		/* cfg is the board's 20-byte record */
 	unsigned int rev;
 	unsigned int rate_code;
 	unsigned int slot;		/* TDM slot index */
@@ -237,6 +241,18 @@ static int cs35l19_power_on(struct cs35l19 *cs)
 	if (st2 & 0x01)
 		dev_warn(cs->dev, "still powered down after power-up (status %02x %02x): no MCLK?\n",
 			 st1, st2);
+
+	/*
+	 * iOS 15 writes the record's last byte to the diagnostic register
+	 * behind its key. The loudspeaker's is the reset value, 0x40; the
+	 * Taptic Engine's amplifier clears it. The built-in default record
+	 * (iOS 8) has no such byte, so it is written only from a board's.
+	 */
+	if (cs->cfg_from_dt) {
+		regmap_write(map, CS35L19_DIAG_LOCK, CS35L19_DIAG_KEY);
+		regmap_write(map, CS35L19_DIAG_CTL, cfg[19]);
+		regmap_write(map, CS35L19_DIAG_LOCK, 0);
+	}
 
 	for (i = 0; i < 8; i++)
 		regmap_write(map, 0x23 + i, cfg[4 + i]);
@@ -485,8 +501,10 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	memcpy(cs->cfg, cs35l19_default_cfg, sizeof(cs->cfg));
 	n = of_property_count_u8_elems(dev->of_node, "apple,speaker-config");
 	if (n == CS35L19_CFG_LEN)
-		of_property_read_u8_array(dev->of_node, "apple,speaker-config",
-					  cs->cfg, CS35L19_CFG_LEN);
+		cs->cfg_from_dt = !of_property_read_u8_array(dev->of_node,
+							     "apple,speaker-config",
+							     cs->cfg,
+							     CS35L19_CFG_LEN);
 
 	ret = regmap_bulk_read(cs->regmap, CS35L19_DEVID_AB, id, 3);
 	if (ret)
