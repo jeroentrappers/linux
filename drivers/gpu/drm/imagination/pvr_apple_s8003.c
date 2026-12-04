@@ -152,6 +152,15 @@
 #define S8003_PM_BLOCK_SIZE		SZ_128K	/* eight pages of the pool */
 #define S8003_PM_BLOCKS_CAP		512u	/* 64 MiB: what a set's lists hold */
 #define S8003_PM_BLOCKS_SHARED		128u	/* 16 MiB: the pools VMs share */
+/*
+ * The pool limits the control words give the firmware, in 4 KiB pages:
+ * Apple's kext tells it the most a pool may grow to between scenes as the
+ * soft limit (+0x58) and three times that as the hard limit (+0x54), its
+ * free list being sized in between. The firmware only asks for more (event
+ * S8003_EVENT_PM_GROW); the host never gives a set more than its lists hold.
+ */
+#define S8003_PM_PAGES_SOFT		(S8003_PM_BLOCKS_CAP * 32)
+#define S8003_PM_PAGES_HARD		(3 * S8003_PM_PAGES_SOFT)
 #define S8003_PM_ENTRY			0x24	/* a block's link word and eight page numbers */
 #define S8003_PM_LIST_HEADER		0x80
 /* No entry runs across a page's end: each page loses less than an entry */
@@ -2160,7 +2169,8 @@ static u64 s8003_pm_aux_va(const struct s8003_pm *pm)
  *
  * The control words give the free list's buffer as Apple's kext does: its
  * address (+0x14) and its size for the largest pool (+0x1c), not the size
- * of the pages the pool has now (+0x20).
+ * of the pages the pool has now (+0x20); and the pool's limits (+0x54,
+ * +0x58) as the most it may grow to, not the pages it has.
  */
 static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s8003_pm *pm,
 			  u32 blocks)
@@ -2241,8 +2251,8 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 	put32(control + 0x24, pm->blocks * 32 - 1);
 	put32(control + 0x34, PVR_DEVICE_PAGE_SIZE);
 	put32(control + 0x40, s8003_meta_addr(list_va));
-	put32(control + 0x54, pm->blocks * 32);
-	put32(control + 0x58, pm->blocks * 32);
+	put32(control + 0x54, S8003_PM_PAGES_HARD);
+	put32(control + 0x58, S8003_PM_PAGES_SOFT);
 	/* The PM's tables: macrotile array, MList, VHEAP */
 	record = control + S8003_PM_RECORD;
 	put64(record + 0xa8, aux_va);
