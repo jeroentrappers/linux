@@ -324,6 +324,27 @@
 		};
 
 		/*
+		 * ADT /arm-io/mca1: SmartIO DMA endpoints 0x2a (TX) and 0x2b
+		 * (RX). On the iPhone 6s its MCLK pin clocks the Taptic Engine
+		 * amplifier.
+		 */
+		mca1: mca@20a0a4000 {
+			compatible = "apple,s8000-mca";
+			reg = <0x2 0x0a0a4000 0x0 0x4000>,
+			      <0x2 0x0a002004 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 202 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca1>;
+			dmas = <&sio 0x2a>, <&sio 0x2b>;
+			dma-names = "tx", "rx";
+			#clock-cells = <0>;
+			clock-output-names = "mca1-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
 		 * ADT /arm-io/mca2: the speaker TDM link of the iPhone 6s and 6s
 		 * Plus (pad 2), SmartIO endpoint 0x2c, bitclock from NCO 2. The
 		 * compatible names that link's setup, so the boards that have
