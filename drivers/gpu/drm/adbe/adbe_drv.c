@@ -92,12 +92,14 @@
 #include <drm/display/drm_dp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_panel.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
@@ -128,6 +130,13 @@
 #define ADP_FORMAT_FLAGS	(BIT(0) | BIT(21) | BIT(22) | GENMASK(27, 24))
 #define ADP_BASE		0x4030
 #define ADP_STRIDE		0x4038
+/*
+ * One-plane layer format words, as the A10 pipe takes them through the FIFO.
+ * The iPhone 7's boot layer is two-plane 10-bit (0x036e4001), with the low
+ * bits in a second plane at ADP_BASE + 4 and ADP_STRIDE + 4.
+ */
+#define ADP_FORMAT_XRGB8888	0x053e4001
+#define ADP_FORMAT_XRGB2101010	0x013e4001
 #define ADP_LAYERS		0x4068
 
 #define ADP_ST_VBI		BIT(0)
@@ -156,7 +165,29 @@
 #define ADP_PKT_TOKEN		GENMASK(15, 0)
 #define ADP_PKT_ENTRY		BIT(29)
 #define ADP_PKT_REG		GENMASK(15, 0)
-#define ADP_PKT_MAX_WORDS	4
+/* layer state, then the colour matrix (CTRL, then 9 coefficients) */
+#define ADP_PKT_MAX_WORDS	20
+
+/*
+ * A10 colour, as iBoot leaves it calibrated for the panel: a gamut matrix
+ * after blending (ADP_CM_*), and in the back end the "panel response
+ * correction" (PRC), a 257-point curve per channel. The PRC curve is plain
+ * MMIO, committed by writing 2 to PRC_COMMIT, and PRC_SIZE is nonzero while
+ * it is on. Its entries 0..255 are u0.14 and entry 256 has 15 bits. Never
+ * read PRC_COMMIT or PRC + 0x04. The matrix goes with each parameter packet.
+ */
+#define ADP_CM_CTRL		0x2074	/* bit 0: bypass */
+#define  ADP_CM_CTRL_BYPASS	BIT(0)
+#define ADP_CM_MATRIX		0x207c	/* 3x3, s4.12, a row per output channel */
+#define BE_BLOCK_EN		0x04
+#define  BE_BLOCK_EN_PRC	BIT(27)
+#define PRC_COMMIT		0x00
+#define PRC_SIZE		0x08
+#define PRC_LUT(c, i)		(0x1000 + 0x400 * (c) + 4 * (i))
+#define PRC_LUT_LAST(c)		(0x1c00 + 4 * (c))
+#define PRC_LUT_SIZE		257
+#define PRC_ENTRY_MAX		0x3fff
+#define PRC_LAST_MAX		0x7fff
 
 /*
  * Display DART (dart-disp0, "dart,s5l8960x" family), read only: TCR at 0xc
@@ -334,12 +365,22 @@ struct adbe {
 	size_t fb_size;
 	u32 boot_base;
 	u32 boot_stride;
+	/*
+	 * Set when the boot layer is not one-plane XRGB8888 (the iPhone 7's).
+	 * The pipe keeps what a packet leaves out, so then every packet carries
+	 * the layer's format word and both planes.
+	 */
+	bool full_layer;
+	u32 boot_format;
+	u32 boot_base1;
+	u32 boot_stride1;
 	u32 saved_inten;
 	bool vbl_enabled;
 
 	/* Staged by the plane update, pushed by the CRTC flush. */
 	u32 next_base;
 	u32 next_stride;
+	u32 next_format;
 	bool next_dirty;
 	/* Commit tail only. */
 	u32 cur_base;
@@ -381,6 +422,17 @@ struct adbe {
 	 * not wait for the PMU or the backlight.
 	 */
 	void __iomem *dp;
+
+	/* A10 colour, if iBoot left it calibrated */
+	void __iomem *prc;		/* NULL: no GAMMA_LUT */
+	u16 prc_base[3][PRC_LUT_SIZE];	/* iBoot's (factory) curve */
+	bool has_cm;			/* iBoot's matrix is set: CTM */
+	s16 cm_cal[9];			/* that matrix, the panel's calibration */
+	u32 cm_words[9];		/* what the next packet carries */
+
+	/* The iPhones' DSI panel sleep control (apple,panel), found on first use */
+	struct device_node *dsi_panel_node;
+	struct drm_panel *dsi_panel;
 	struct drm_dp_aux aux;
 	struct notifier_block pm_nb;
 	struct gpio_desc *lcd_ldo;
@@ -477,6 +529,19 @@ static void adbe_pkt_push(struct adbe *adbe, const u32 *words,
 	       FIELD_PREP(ADP_PKT_TOKEN, token), adbe->regs + ADP_PKT);
 	for (i = 0; i < count; i++)
 		writel(words[i], adbe->regs + ADP_PKT);
+}
+
+/* Consecutive registers from @reg */
+static unsigned int adbe_pkt_add_n(u32 *words, unsigned int count, u32 reg,
+				   const u32 *values, unsigned int n)
+{
+	unsigned int i;
+
+	words[count++] = ADP_PKT_ENTRY | FIELD_PREP(ADP_PKT_COUNT, n) |
+			 FIELD_PREP(ADP_PKT_REG, reg);
+	for (i = 0; i < n; i++)
+		words[count++] = values[i];
+	return count;
 }
 
 static unsigned int adbe_pkt_add(u32 *words, unsigned int count, u32 reg,
@@ -576,7 +641,7 @@ static void adbe_flip_timeout(struct timer_list *t)
  * given and vblank is available, it completes when the pipe applies the
  * packet and *@event is cleared.
  */
-static int adbe_kick(struct adbe *adbe, u32 base, u32 stride,
+static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 		     struct drm_pending_vblank_event **event)
 {
 	u32 words[ADP_PKT_MAX_WORDS];
@@ -586,9 +651,26 @@ static int adbe_kick(struct adbe *adbe, u32 base, u32 stride,
 	u32 status;
 	int ret;
 
-	if (readl(adbe->regs + ADP_STRIDE) != stride)
-		count = adbe_pkt_add(words, count, ADP_STRIDE, stride);
-	count = adbe_pkt_add(words, count, ADP_BASE, base);
+	if (adbe->full_layer) {
+		/* Format, both bases, both strides. One plane: the second like the first. */
+		u32 layer[5] = { format, base, base, stride, stride };
+
+		if (format == adbe->boot_format && base == adbe->boot_base) {
+			layer[2] = adbe->boot_base1;
+			layer[4] = adbe->boot_stride1;
+		}
+		count = adbe_pkt_add_n(words, count, ADP_FORMAT, layer, ARRAY_SIZE(layer));
+	} else {
+		if (readl(adbe->regs + ADP_STRIDE) != stride)
+			count = adbe_pkt_add(words, count, ADP_STRIDE, stride);
+		count = adbe_pkt_add(words, count, ADP_BASE, base);
+	}
+
+	if (adbe->has_cm) {
+		count = adbe_pkt_add(words, count, ADP_CM_CTRL, 0);
+		count = adbe_pkt_add_n(words, count, ADP_CM_MATRIX, adbe->cm_words,
+				       ARRAY_SIZE(adbe->cm_words));
+	}
 
 	ret = adbe_fifo_wait_ready(adbe);
 	if (ret) {
@@ -643,13 +725,18 @@ static void adbe_park_pipe(struct adbe *adbe)
 	    readl(adbe->regs + ADP_BASE) == adbe->boot_base)
 		return;
 
-	if (!adbe_kick(adbe, adbe->boot_base, adbe->boot_stride, NULL) &&
+	if (!adbe_kick(adbe, adbe->boot_format, adbe->boot_base, adbe->boot_stride, NULL) &&
 	    !readl_poll_timeout(adbe->regs + ADP_BASE, base,
 				base == adbe->boot_base, 1000,
 				ADBE_PARK_WAIT_US))
 		return;
 
 	dev_warn(adbe->drm.dev, "park packet not applied, storing the boot base\n");
+	if (adbe->full_layer) {
+		writel(adbe->boot_format, adbe->regs + ADP_FORMAT);
+		writel(adbe->boot_base1, adbe->regs + ADP_BASE + 4);
+		writel(adbe->boot_stride1, adbe->regs + ADP_STRIDE + 4);
+	}
 	writel(adbe->boot_stride, adbe->regs + ADP_STRIDE);
 	writel(adbe->boot_base, adbe->regs + ADP_BASE);
 	if (!adbe_fifo_wait_ready(adbe)) {
@@ -842,6 +929,8 @@ static void adbe_plane_atomic_update(struct drm_plane *plane,
 	/* Keep the tag bits iBoot left in the low bits of both words. */
 	adbe->next_base = adbe_tag_word(bus, adbe->boot_base);
 	adbe->next_stride = adbe_tag_word(fb->pitches[0], adbe->boot_stride);
+	adbe->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ?
+			    ADP_FORMAT_XRGB2101010 : ADP_FORMAT_XRGB8888;
 	adbe->next_dirty = true;
 	/* DRM drops its reference at flip completion, which may precede the
 	 * boundary the pipe applies the base at; keep it mapped until then.
@@ -866,12 +955,82 @@ static const struct drm_plane_funcs adbe_plane_funcs = {
 
 static const u32 adbe_formats[] = {
 	DRM_FORMAT_XRGB8888,
+	/* Only with full_layer: the others never switch the layer's format. */
+	DRM_FORMAT_XRGB2101010,
 };
 
 static const u64 adbe_modifiers[] = {
 	DRM_FORMAT_MOD_LINEAR,
 	DRM_FORMAT_MOD_INVALID,
 };
+
+/* @u (0xffff = 1.0) through the factory curve @base, linear between its points */
+static u32 adbe_prc_eval(const u16 *base, u16 u)
+{
+	u64 x = div_u64((u64)u << 24, 0xffff);		/* position, 16.16, 0..256 */
+	unsigned int i = x >> 16;
+	s64 frac = x & 0xffff;
+
+	if (i >= PRC_LUT_SIZE - 1)
+		return base[PRC_LUT_SIZE - 1];
+	return base[i] + (((s64)base[i + 1] - base[i]) * frac >> 16);
+}
+
+/*
+ * The factory curve, after the user's GAMMA_LUT if there is one, so that a
+ * night light or the like keeps the panel's calibration.
+ */
+static void adbe_prc_load(struct adbe *adbe, const struct drm_property_blob *blob)
+{
+	const struct drm_color_lut *lut = blob ? blob->data : NULL;
+	unsigned int c, i;
+
+	for (c = 0; c < 3; c++) {
+		for (i = 0; i < PRC_LUT_SIZE; i++) {
+			u32 v = adbe->prc_base[c][i];
+
+			if (lut)
+				v = adbe_prc_eval(adbe->prc_base[c],
+						  c == 0 ? lut[i].red :
+						  c == 1 ? lut[i].green : lut[i].blue);
+			if (i < PRC_LUT_SIZE - 1)
+				writel(min(v, PRC_ENTRY_MAX), adbe->prc + PRC_LUT(c, i));
+			else
+				writel(min(v, PRC_LAST_MAX), adbe->prc + PRC_LUT_LAST(c));
+		}
+	}
+	writel(2, adbe->prc + PRC_COMMIT);
+}
+
+/*
+ * The calibration times the CTM (S31.32 sign-magnitude), for the next
+ * packets. The CTM acts on linear values, between the colour manager's
+ * fixed curves.
+ */
+static void adbe_cm_set(struct adbe *adbe, const struct drm_property_blob *blob)
+{
+	const struct drm_color_ctm *ctm = blob ? blob->data : NULL;
+	int r, c, k;
+
+	for (r = 0; r < 3; r++) {
+		for (c = 0; c < 3; c++) {
+			s64 v = 0;
+
+			if (!ctm) {
+				adbe->cm_words[3 * r + c] = (u16)adbe->cm_cal[3 * r + c];
+				continue;
+			}
+			for (k = 0; k < 3; k++) {
+				u64 x = ctm->matrix[3 * k + c];
+				s64 q = min_t(u64, x & ~BIT_ULL(63), 16ULL << 32);
+
+				v += adbe->cm_cal[3 * r + k] * (x & BIT_ULL(63) ? -q : q);
+			}
+			v = (v + BIT_ULL(31)) >> 32;
+			adbe->cm_words[3 * r + c] = (u16)clamp_t(s64, v, S16_MIN, S16_MAX);
+		}
+	}
+}
 
 static int adbe_crtc_atomic_check(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
@@ -885,6 +1044,9 @@ static int adbe_crtc_atomic_check(struct drm_crtc *crtc,
 	if (crtc_state->mode.hdisplay != adbe->mode.hdisplay ||
 	    crtc_state->mode.vdisplay != adbe->mode.vdisplay)
 		return -EINVAL;
+	if (crtc_state->gamma_lut &&
+	    drm_color_lut_size(crtc_state->gamma_lut) != PRC_LUT_SIZE)
+		return -EINVAL;
 
 	return drm_atomic_helper_check_crtc_primary_plane(crtc_state);
 }
@@ -897,9 +1059,17 @@ static void adbe_crtc_atomic_flush(struct drm_crtc *crtc,
 	unsigned long flags;
 
 	crtc->state->event = NULL;
+	if (crtc->state->color_mgmt_changed) {
+		if (adbe->prc)
+			adbe_prc_load(adbe, crtc->state->gamma_lut);
+		if (adbe->has_cm) {
+			adbe_cm_set(adbe, crtc->state->ctm);
+			adbe->next_dirty = true;	/* the matrix goes in a packet */
+		}
+	}
 	if (adbe->next_dirty) {
 		adbe->next_dirty = false;
-		adbe_kick(adbe, adbe->next_base, adbe->next_stride, &event);
+		adbe_kick(adbe, adbe->next_format, adbe->next_base, adbe->next_stride, &event);
 	}
 	if (!event)
 		return;
@@ -937,10 +1107,40 @@ static void adbe_backlight_set(struct adbe *adbe, bool on)
 	mutex_unlock(&adbe->panel_lock);
 }
 
+/*
+ * The panel sleeps while the CRTC is off (the display blanked) and wakes when
+ * it comes back on. iBoot leaves it on, so it starts out enabled.
+ */
+static void adbe_dsi_panel_set(struct adbe *adbe, bool on)
+{
+	if (!adbe->dsi_panel) {
+		struct drm_panel *panel;
+
+		if (!adbe->dsi_panel_node)
+			return;
+		panel = of_drm_find_panel(adbe->dsi_panel_node);
+		if (IS_ERR(panel))
+			return;
+		adbe->dsi_panel = panel;
+		drm_panel_prepare(panel);
+		drm_panel_enable(panel);
+		if (on)
+			return;
+	}
+	if (on) {
+		drm_panel_prepare(adbe->dsi_panel);
+		drm_panel_enable(adbe->dsi_panel);
+	} else {
+		drm_panel_disable(adbe->dsi_panel);
+		drm_panel_unprepare(adbe->dsi_panel);
+	}
+}
+
 static void adbe_crtc_atomic_enable(struct drm_crtc *crtc,
 				    struct drm_atomic_commit *state)
 {
 	drm_crtc_vblank_on(crtc);
+	adbe_dsi_panel_set(to_adbe(crtc->dev), true);
 	adbe_backlight_set(to_adbe(crtc->dev), true);
 }
 
@@ -962,6 +1162,7 @@ static void adbe_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 	adbe->next_dirty = false;
 	adbe_park(adbe);
+	adbe_dsi_panel_set(adbe, false);
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (crtc->state->event && !crtc->state->active) {
@@ -1099,7 +1300,7 @@ static struct device_node *adbe_find_boot_fb(struct adbe *adbe)
 		    height < ADBE_MIN_SIZE || height > ADBE_MAX_SIZE ||
 		    stride < width * 4 || stride > SZ_32K ||
 		    stride % ADBE_ALIGN ||
-		    strcmp(format, "x8r8g8b8") ||
+		    (strcmp(format, "x8r8g8b8") && strcmp(format, "x2r10g10b10")) ||
 		    resource_size(&adbe->boot) < (u64)stride * height) {
 			dev_err(adbe->drm.dev,
 				"boot framebuffer %ux%u, stride %u, %s not supported\n",
@@ -1108,6 +1309,7 @@ static struct device_node *adbe_find_boot_fb(struct adbe *adbe)
 			return ERR_PTR(-EINVAL);
 		}
 		adbe_init_mode(adbe, width, height);
+		adbe->full_layer = !strcmp(format, "x2r10g10b10");
 		adbe->pitch = stride;
 		adbe->fb_size = (size_t)stride * height;
 		return np;
@@ -1267,6 +1469,54 @@ static int adbe_check_dart_bypass(struct adbe *adbe, u32 bus, phys_addr_t pa)
 /* Non-requesting views. Only an owned, blocked rollback may force-clear
  * residual translate bits, after the IOMMU driver has attempted the detach.
  */
+static void adbe_put_node(void *np)
+{
+	of_node_put(np);
+}
+
+/*
+ * A10 colour. The PRC curve is used only if iBoot left it on (switching the
+ * block on would need the timing generator stopped), and it is read back as
+ * the panel's calibration. The matrix is used only if iBoot set it up: to
+ * iOS too, bypassed or all zero means "not set up".
+ */
+static int adbe_color_probe(struct adbe *adbe, struct platform_device *pdev)
+{
+	void __iomem *be, *prc;
+	unsigned int c, i;
+
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "prc") &&
+	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "be")) {
+		be = devm_platform_ioremap_resource_byname(pdev, "be");
+		if (IS_ERR(be))
+			return PTR_ERR(be);
+		prc = devm_platform_ioremap_resource_byname(pdev, "prc");
+		if (IS_ERR(prc))
+			return PTR_ERR(prc);
+		if ((readl(be + BE_BLOCK_EN) & BE_BLOCK_EN_PRC) && readl(prc + PRC_SIZE)) {
+			for (c = 0; c < 3; c++) {
+				for (i = 0; i < PRC_LUT_SIZE - 1; i++)
+					adbe->prc_base[c][i] = readl(prc + PRC_LUT(c, i)) &
+							       PRC_ENTRY_MAX;
+				adbe->prc_base[c][i] = readl(prc + PRC_LUT_LAST(c)) &
+						       PRC_LAST_MAX;
+			}
+			adbe->prc = prc;
+		} else {
+			dev_info(&pdev->dev, "panel response correction off: no gamma\n");
+		}
+
+		if (!(readl(adbe->regs + ADP_CM_CTRL) & ADP_CM_CTRL_BYPASS)) {
+			for (i = 0; i < ARRAY_SIZE(adbe->cm_cal); i++) {
+				adbe->cm_cal[i] = (s16)readl(adbe->regs + ADP_CM_MATRIX + 4 * i);
+				adbe->has_cm |= adbe->cm_cal[i] != 0;
+			}
+			adbe_cm_set(adbe, NULL);
+		}
+	}
+	return 0;
+}
+
 static void adbe_dart_iounmap(void *map)
 {
 	iounmap(map);
@@ -1393,7 +1643,7 @@ static int adbe_verify_show(struct adbe *adbe, u32 base, u32 stride,
 	unsigned int i;
 	int ret;
 
-	ret = adbe_kick(adbe, base, stride, NULL);
+	ret = adbe_kick(adbe, adbe->boot_format, base, stride, NULL);
 	if (ret)
 		goto out;
 	ret = readl_poll_timeout(adbe->regs + ADP_STATUS, status,
@@ -1964,6 +2214,9 @@ static int adbe_adopt(struct adbe *adbe)
 
 	adbe->boot_base = base;
 	adbe->boot_stride = stride;
+	adbe->boot_format = readl(adbe->regs + ADP_FORMAT);
+	adbe->boot_base1 = readl(adbe->regs + ADP_BASE + 4);
+	adbe->boot_stride1 = readl(adbe->regs + ADP_STRIDE + 4);
 	adbe->cur_base = base;
 	adbe->bus_offset = adbe->boot.start - (base & ~ADBE_ADDR_TAG);
 	adbe->saved_inten = readl(adbe->regs + ADP_INTEN);
@@ -1991,7 +2244,8 @@ static int adbe_modeset_init(struct adbe *adbe)
 
 	ret = drm_universal_plane_init(drm, &adbe->plane, BIT(0),
 				       &adbe_plane_funcs, adbe_formats,
-				       ARRAY_SIZE(adbe_formats), adbe_modifiers,
+				       adbe->full_layer ? ARRAY_SIZE(adbe_formats) : 1,
+				       adbe_modifiers,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;
@@ -2002,6 +2256,14 @@ static int adbe_modeset_init(struct adbe *adbe)
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&adbe->crtc, &adbe_crtc_helper_funcs);
+	if (adbe->prc) {
+		ret = drm_mode_crtc_set_gamma_size(&adbe->crtc, PRC_LUT_SIZE);
+		if (ret)
+			return ret;
+	}
+	if (adbe->prc || adbe->has_cm)
+		drm_crtc_enable_color_mgmt(&adbe->crtc, 0, adbe->has_cm,
+					   adbe->prc ? PRC_LUT_SIZE : 0);
 
 	ret = drmm_encoder_init(drm, &adbe->encoder, NULL,
 				DRM_MODE_ENCODER_NONE, NULL);
@@ -2652,6 +2914,15 @@ static int adbe_probe(struct platform_device *pdev)
 	adbe->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(adbe->regs))
 		return PTR_ERR(adbe->regs);
+	ret = adbe_color_probe(adbe, pdev);
+	if (ret)
+		return ret;
+	adbe->dsi_panel_node = of_parse_phandle(dev->of_node, "apple,panel", 0);
+	if (adbe->dsi_panel_node) {
+		ret = devm_add_action_or_reset(dev, adbe_put_node, adbe->dsi_panel_node);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * With a panel supply, the panel goes off in system sleep and the
@@ -2696,6 +2967,12 @@ static int adbe_probe(struct platform_device *pdev)
 	if (!adbe->boot_va) {
 		ret = -ENOMEM;
 		goto put_fb;
+	}
+
+	/* The DART would need the boot layer's second plane mapped too. */
+	if (dart_scanout && adbe->full_layer) {
+		dev_info(dev, "two-plane boot layer: scanout stays in bypass\n");
+		dart_scanout = false;
 	}
 
 	/* Before any allocation: buffers then come from the DART's domain. */

@@ -108,9 +108,9 @@
 	};
 };
 
-/* The G6430: firmware boot, commands and runtime PM run on the J71 */
+/* The S5L8965X's G6430 */
 &gpu {
-	status = "okay";
+	compatible = "apple,s5l8965x-gpu", "apple,s5l8960x-gpu";
 };
 
 &framebuffer0 {
@@ -226,6 +226,12 @@
 				remote-endpoint = <&usbdev_role>;
 			};
 		};
+	};
+
+	/* The PMIC powers the board off; the charger can keep it on. */
+	poweroff {
+		compatible = "apple,d2089-poweroff";
+		power-supplies = <&tristar_charger>;
 	};
 };
 

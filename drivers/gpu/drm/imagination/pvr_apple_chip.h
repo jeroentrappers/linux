@@ -110,6 +110,8 @@ struct pvr_apple {
 	ktime_t gate_off;		/* last successful runtime power-off */
 
 	struct mutex submit_lock;	/* job slots, rings, producer index, GPU VM */
+	struct mutex wb_lock;		/* &pvr_apple_chip.write_out and wb_seq */
+	u32 wb_seq;			/* compute jobs written out, up to this stamp */
 	u32 last_seq;			/* last submitted compute job */
 	u32 ta_seq;			/* last submitted geometry job */
 	u32 frag_seq;			/* last submitted fragment job */
@@ -241,6 +243,9 @@ struct pvr_apple {
  * struct pvr_apple_chip - One chip's firmware processor, memory layout and jobs
  * @fw_name: Firmware file, unless the device tree names one (firmware-name).
  * @perf_state_max: Fastest Fender power state, used without an OPP table.
+ * @fixed_perf_state: Stay in @perf_state_max even with an OPP table: the
+ *	table only describes the states; the host changes none (no devfreq,
+ *	no cooling device).
  * @compute_slots: Compute jobs the firmware's memory holds at a time.
  * @render_job_size: Bytes @prepare_geom and @prepare_frag fill.
  * @geom_stream: How a geometry job's command stream from userspace is decoded.
@@ -321,6 +326,9 @@ struct pvr_apple {
  * @max_power_state: Highest state licensed for fault capture; optional.
  * @report_fault: Capture the MMU fault state after a firmware fault, in place
  *	of the licence-checked bank read (pvr_apple_report_mmu_fault()); optional.
+ * @fault_recorded: Whether the firmware recorded a fault in memory since it
+ *	started: the completion check then faults the job at once instead of
+ *	waiting for its timeout. Optional.
  * @debugfs_show: More lines for debugfs apple_jobs; optional.
  * @debugfs_reset: Zero the chip's statistics with apple_jobs'; optional.
  * @job_retired: Job @seq of @engine left the pending list, under fence_lock
@@ -340,6 +348,12 @@ struct pvr_apple {
  * @vm_scenes: How many scenes of this VM the firmware may hold now, at most
  *	@scenes. Called in atomic context.
  * @mmu_flush: Page tables of some VM changed. May be called in atomic context.
+ * @switch_vm: Load page-table root @root for GPU context 0, in place of the
+ *	&pvr_apple_layout.mmu_root and MMU_CBASE writes; the GPU is idle and
+ *	submit_lock held. The generation bump stays generic. Optional.
+ * @write_out: Make the stores of the compute jobs completed so far visible
+ *	to the host, before their fences signal. Sleeps; no compute job runs
+ *	(a chip with it keeps one compute job in flight). Optional.
  *
  * A chip with neither @write_compute nor @submit takes no jobs: its firmware
  * is started and stopped, no context is created on it
@@ -353,6 +367,7 @@ struct pvr_apple {
 struct pvr_apple_chip {
 	const char *fw_name;
 	u32 perf_state_max;
+	bool fixed_perf_state;
 	u32 compute_slots;
 	size_t render_job_size;
 	const struct pvr_stream_cmd_defs *geom_stream;
@@ -389,6 +404,7 @@ struct pvr_apple_chip {
 	void (*write_frag)(struct pvr_apple *apple, u32 seq, const void *hw);
 	void (*report_hang)(struct pvr_apple *apple);
 	void (*report_fault)(struct pvr_apple *apple);
+	bool (*fault_recorded)(struct pvr_apple *apple);
 	void (*debugfs_show)(struct pvr_apple *apple, struct seq_file *s);
 	void (*debugfs_reset)(struct pvr_apple *apple);
 	void (*job_retired)(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq);
@@ -412,6 +428,8 @@ struct pvr_apple_chip {
 	 */
 	bool (*joint)(struct pvr_apple *apple);
 	void (*mmu_flush)(struct pvr_apple *apple);
+	void (*switch_vm)(struct pvr_apple *apple, dma_addr_t root);
+	int (*write_out)(struct pvr_apple *apple);
 	/* Acknowledge the firmware's interrupt at its source; hard IRQ context */
 	void (*irq_ack)(struct pvr_apple *apple);
 	/* The chip's own lines of debugfs apple_jobs */

@@ -68,8 +68,24 @@
 struct tristar_charger;
 struct tristar_pack;
 
+/* How the source holds up under the present grant, as a chip can tell. */
+enum tristar_sag {
+	TRISTAR_SAG_NONE,	/* the input holds */
+	TRISTAR_SAG_UNSURE,	/* no usable sample this time: hold the step */
+	TRISTAR_SAG_DROOP,	/* the source sags: back off a step */
+	TRISTAR_SAG_FAULT,	/* outside the safe range: fall back */
+};
+
+static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg);
+
 /* Keep shared charging policy independent of the PMIC input-limit registers. */
 struct tristar_chip_info {
+	/*
+	 * Optional: tell input sag while a grant is above the fallback or
+	 * aims above 1 A. A board with a VBUS ADC reads it; one without
+	 * could report the PMIC's input-collapse state instead.
+	 */
+	enum tristar_sag (*input_sag)(struct tristar_charger *chg);
 	int (*prepare)(struct tristar_charger *chg);
 	bool (*pack_allows)(struct tristar_charger *chg, const struct tristar_pack *pack);
 	unsigned int status_size, control_size;
@@ -209,6 +225,16 @@ static const struct tristar_pmic tristar_d2355 = {
 #define TRISTAR_EVENT_DEBOUNCE_MS	50
 /* More source events than this per second means something is stuck. */
 #define TRISTAR_IRQ_STORM		200
+/*
+ * Lightning VBUS telemetry bounds (mV) for low-voltage (5 V) charging:
+ * overvoltage (> 5.5 V, e.g. high-voltage PD) and severe brownout (< 4.35 V)
+ * fault to the fallback; normal cable/adapter droop below 4.5 V caps the
+ * input current by backing off a step instead of terminating charging.
+ */
+#define TRISTAR_VBUS_MAX_MV		5500
+#define TRISTAR_VBUS_DROOP_MV		4500
+#define TRISTAR_VBUS_FAULT_MV		4350
+#define TRISTAR_VBUS_READ_RETRIES	3
 
 enum tristar_phase {
 	TRISTAR_EMPTY,
@@ -251,7 +277,10 @@ struct tristar_charger {
 	u32 adc_base;
 	unsigned int max_ma;
 	struct iio_channel *vbus;
-	bool vbus_fault;
+	unsigned int sag_limit_ma;	/* input cap found by sag, 0 for none */
+	unsigned int vbus_read_errors;
+	bool sag_seen;			/* one sag sample, awaiting a second */
+	bool input_fault;
 
 	/* Serializes policy state and PMIC/Tristar sequences. */
 	struct mutex lock;
@@ -338,6 +367,7 @@ static int tristar_d2365_read_status(struct tristar_charger *chg,
 }
 
 static const struct tristar_chip_info tristar_d2365_chip = {
+	.input_sag = tristar_vbus_sag,
 	.adc_error_mask = 0x80,
 	.read_limit = tristar_d2365_read_limit,
 	.write_limit = tristar_d2365_write_limit,
@@ -884,14 +914,16 @@ static void tristar_set_usb(struct tristar_charger *chg, bool on)
 	}
 }
 
-/* The highest grant the source allows, up to the board maximum. */
+/* The highest grant the source allows, up to the board and VBUS maximums. */
 static unsigned int tristar_target_code(struct tristar_charger *chg)
 {
 	unsigned int ma = max(chg->source_ma, tristar_usb_ma(chg));
+	unsigned int cap = chg->sag_limit_ma ?
+			   min(chg->max_ma, chg->sag_limit_ma) : chg->max_ma;
 
 	if (ma <= tristar_code_ma(chg, chg->chip->fallback_code))
 		return chg->chip->fallback_code;
-	return tristar_ma_code(chg, min(ma, chg->max_ma));
+	return tristar_ma_code(chg, min(ma, cap));
 }
 
 /* Follow a changed allowance once the source is identified. Caller holds lock. */
@@ -924,7 +956,10 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	/* Before anything else: a host must not start a session yet. */
 	tristar_set_usb(chg, false);
 	chg->present = true;
-	chg->vbus_fault = false;
+	chg->sag_limit_ma = 0;
+	chg->vbus_read_errors = 0;
+	chg->sag_seen = false;
+	chg->input_fault = false;
 	chg->phase = TRISTAR_SETTLING;
 	chg->attach_ns = now;
 	chg->hold_ns = now;
@@ -1064,12 +1099,103 @@ static bool tristar_debouncing(struct tristar_charger *chg, u64 now)
 	       (s64)(now - line_ns) < (s64)TRISTAR_EVENT_DEBOUNCE_MS * NSEC_PER_MSEC;
 }
 
+/*
+ * VBUS at the connector, after the cable's and adapter's IR drop, for boards
+ * whose PMIC samples it. A failed read holds the step a few times before it
+ * counts as a fault.
+ */
+static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg)
+{
+	int mv, ret;
+
+	if (!IS_REACHABLE(CONFIG_IIO) || !chg->vbus)
+		return TRISTAR_SAG_NONE;
+	ret = iio_read_channel_processed(chg->vbus, &mv);
+	if (ret) {
+		if (++chg->vbus_read_errors >= TRISTAR_VBUS_READ_RETRIES) {
+			dev_warn(chg->dev, "VBUS unreadable (error %d after %u attempts)\n",
+				 ret, chg->vbus_read_errors);
+			return TRISTAR_SAG_FAULT;
+		}
+		dev_dbg(chg->dev, "VBUS read error %d (%u/%u), holding step\n",
+			ret, chg->vbus_read_errors, TRISTAR_VBUS_READ_RETRIES);
+		return TRISTAR_SAG_UNSURE;
+	}
+	chg->vbus_read_errors = 0;
+	if (chg->phase == TRISTAR_RAMPING)
+		dev_dbg(chg->dev, "VBUS %d mV at %u mA (target %u mA)\n", mv,
+			tristar_code_ma(chg, chg->code),
+			tristar_code_ma(chg, chg->target_code));
+	if (mv < TRISTAR_VBUS_FAULT_MV || mv > TRISTAR_VBUS_MAX_MV) {
+		dev_warn(chg->dev, "VBUS %d mV outside the safe range\n", mv);
+		return TRISTAR_SAG_FAULT;
+	}
+	if (mv < TRISTAR_VBUS_DROOP_MV) {
+		dev_dbg(chg->dev, "VBUS droop: %d mV\n", mv);
+		return TRISTAR_SAG_DROOP;
+	}
+	return TRISTAR_SAG_NONE;
+}
+
+/*
+ * Ask the chip how the source holds up while there is a grant worth
+ * watching: a fault falls back, a sag backs off one step and caps the input
+ * for this attachment. A sag must show in two samples in a row before the
+ * limit is lowered, as the SN2400 driver's foldback debounce does: a single
+ * low sample during a load step must not cost the attachment its current.
+ * Returns true when the ramp or guard must not go on this time. Caller
+ * holds lock.
+ */
+static bool tristar_check_sag(struct tristar_charger *chg)
+{
+	unsigned int cur_ma = tristar_code_ma(chg, chg->code);
+	unsigned int fallback_ma = tristar_code_ma(chg, chg->chip->fallback_code);
+	enum tristar_sag sag;
+
+	if (!chg->chip->input_sag || chg->input_fault)
+		return false;
+	if (cur_ma <= fallback_ma && tristar_code_ma(chg, chg->target_code) <= 1000)
+		return false;
+
+	sag = chg->chip->input_sag(chg);
+	if (sag == TRISTAR_SAG_DROOP && !chg->sag_seen) {
+		chg->sag_seen = true;
+		return true;
+	}
+	chg->sag_seen = false;
+	switch (sag) {
+	case TRISTAR_SAG_NONE:
+		return false;
+	case TRISTAR_SAG_UNSURE:
+		return true;
+	case TRISTAR_SAG_FAULT:
+		chg->input_fault = true;
+		chg->phase = TRISTAR_FAULT;
+		tristar_withdraw(chg, chg->chip->fallback_code);
+		dev_warn(chg->dev, "input guard tripped; holding the fallback\n");
+		return true;
+	case TRISTAR_SAG_DROOP:
+		chg->sag_limit_ma = cur_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
+				    cur_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
+		chg->target_code = tristar_target_code(chg);
+		tristar_withdraw(chg, chg->target_code);
+		chg->phase = TRISTAR_CHARGING;
+		dev_info(chg->dev, "input sags at %u mA; capping input to %u mA\n",
+			 cur_ma, tristar_code_ma(chg, chg->target_code));
+		return true;
+	}
+	return false;
+}
+
 static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 {
 	struct tristar_pack pack;
-	unsigned int next, from_ma = tristar_code_ma(chg, chg->code);
+	unsigned int next, from_ma;
 	u64 wait;
 
+	if (tristar_check_sag(chg))
+		return;
+	from_ma = tristar_code_ma(chg, chg->code);
 	if (tristar_debouncing(chg, now) ||
 	    (chg->step_ns && now - chg->step_ns < chg->step_wait_ns))
 		return;
@@ -1170,6 +1296,8 @@ static void tristar_guard(struct tristar_charger *chg, u64 now)
 {
 	struct tristar_pack pack;
 
+	if (tristar_check_sag(chg))
+		return;
 	if (now - chg->guard_ns < NSEC_PER_SEC)
 		return;
 	chg->guard_ns = now;
@@ -1300,6 +1428,9 @@ static void tristar_poll(struct work_struct *work)
 			chg->phase = TRISTAR_EMPTY;
 			chg->source[0] = '\0';
 			chg->source_ma = 0;
+			chg->sag_limit_ma = 0;
+			chg->vbus_read_errors = 0;
+			chg->sag_seen = false;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 			if (tristar_set_code(chg, chg->chip->handoff_code))
@@ -1319,20 +1450,7 @@ static void tristar_poll(struct work_struct *work)
 		tristar_new_attachment(chg, now);
 		goto again;
 	}
-	if (IS_REACHABLE(CONFIG_IIO) && chg->vbus && !chg->vbus_fault &&
-	    (chg->phase == TRISTAR_RAMPING || chg->phase == TRISTAR_CHARGING) &&
-	    tristar_code_ma(chg, chg->target_code) > 1000) {
-		int mv, ret;
-
-		ret = iio_read_channel_processed(chg->vbus, &mv);
-		if (ret || mv < 4750 || mv > 5500) {
-			chg->vbus_fault = true;
-			chg->phase = TRISTAR_FAULT;
-			dev_warn(chg->dev, "VBUS guard tripped (sample %d mV, error %d)\n",
-				 ret ? 0 : mv, ret);
-		}
-	}
-	if (chg->vbus_fault)
+	if (chg->input_fault)
 		tristar_withdraw(chg, chg->chip->fallback_code);
 	if (chg->phase == TRISTAR_FAULT) {
 		/* USB data must not depend on charging working. */

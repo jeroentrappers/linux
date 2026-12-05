@@ -230,7 +230,10 @@ static struct devfreq_simple_ondemand_data pvr_apple_ondemand = {
 	.downdifferential = 10,
 };
 
-/* The GPU's OPP table, if the bootloader filled one: its fastest state */
+/*
+ * The GPU's OPP table, if the bootloader filled one: its fastest state,
+ * unless the chip stays in a fixed one (&pvr_apple_chip.fixed_perf_state)
+ */
 static void pvr_apple_opp_init(struct pvr_apple *apple)
 {
 	struct device *dev = apple_dev(apple);
@@ -239,6 +242,8 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 
 	apple->perf_state_max = apple->chip->perf_state_max;
 	if (devm_pm_opp_of_add_table(dev) || dev_pm_opp_get_opp_count(dev) <= 0)
+		return;
+	if (apple->chip->fixed_perf_state)
 		return;
 	opp = dev_pm_opp_find_freq_floor(dev, &freq);
 	if (IS_ERR(opp))
@@ -266,7 +271,8 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	unsigned long freq = ULONG_MAX;
 	struct dev_pm_opp *opp;
 
-	if (apple->devfreq || pvr_apple_perf_state || dev_pm_opp_get_opp_count(dev) <= 0)
+	if (apple->devfreq || apple->chip->fixed_perf_state || pvr_apple_perf_state ||
+	    dev_pm_opp_get_opp_count(dev) <= 0)
 		return;
 	opp = dev_pm_opp_find_freq_floor(dev, &freq);
 	if (IS_ERR(opp))
@@ -385,6 +391,8 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	pvr_dev->apple = apple;
 	err = devm_mutex_init(dev, &apple->submit_lock);
 	if (!err)
+		err = devm_mutex_init(dev, &apple->wb_lock);
+	if (!err)
 		err = devm_mutex_init(dev, &apple->perf_lock);
 	if (!err)
 		err = devm_mutex_init(dev, &apple->devfreq_lock);
@@ -405,6 +413,12 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	if (IS_ERR(apple->fender))
 		return PTR_ERR(apple->fender);
 
+	/*
+	 * Before init, which may read the chip's rows from it, and before
+	 * powering on: power_on() requests the fastest state.
+	 */
+	pvr_apple_opp_init(apple);
+
 	err = apple->chip->init(apple);
 	if (err)
 		return err;
@@ -418,9 +432,6 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	err = devm_add_action(dev, pvr_apple_stop_firmware, apple);
 	if (err)
 		return err;
-
-	/* Before powering on: power_on() requests the fastest state */
-	pvr_apple_opp_init(apple);
 
 	/*
 	 * Each runtime resume boots the firmware again: idle for longer than
@@ -660,9 +671,13 @@ static void pvr_apple_switch_vm(struct pvr_apple *apple, struct pvr_vm_context *
 	lockdep_assert_held(&apple->submit_lock);
 	if (root == apple->vm_root)
 		return;
-	*(__le64 *)(apple->heap + apple->layout.mmu_root) = cpu_to_le64(root);
-	pvr_cr_write32(pvr_dev, ROGUE_CR_MMU_CBASE_MAPPING_CONTEXT, 0);
-	pvr_cr_write32(pvr_dev, ROGUE_CR_MMU_CBASE_MAPPING, (u32)(root >> 12));
+	if (apple->chip->switch_vm) {
+		apple->chip->switch_vm(apple, root);
+	} else {
+		*(__le64 *)(apple->heap + apple->layout.mmu_root) = cpu_to_le64(root);
+		pvr_cr_write32(pvr_dev, ROGUE_CR_MMU_CBASE_MAPPING_CONTEXT, 0);
+		pvr_cr_write32(pvr_dev, ROGUE_CR_MMU_CBASE_MAPPING, (u32)(root >> 12));
+	}
 	gen = (__le32 *)(apple->heap + apple->layout.mmu_gen);
 	*gen = cpu_to_le32(le32_to_cpu(*gen) + 0x400000);	/* full invalidation */
 	wmb();
@@ -1016,14 +1031,38 @@ int pvr_apple_wait_idle(struct pvr_apple *apple, unsigned int timeout_us)
  * a negative error. May sleep: for a free job slot, and before switching GPU
  * context 0 to another VM until that VM's jobs have retired.
  */
+/*
+ * &pvr_apple_chip.write_out for the compute jobs completed so far, once
+ * each: from the completion check before their fences signal, and before
+ * the next compute job starts.
+ */
+static void pvr_apple_write_out(struct pvr_apple *apple)
+{
+	u32 done;
+	int err;
+
+	mutex_lock(&apple->wb_lock);
+	done = pvr_apple_completed_seq(apple);
+	if ((s32)(done - apple->wb_seq) > 0) {
+		err = apple->chip->write_out(apple);
+		if (err)
+			dev_warn_ratelimited(apple_dev(apple),
+					     "write-out after compute job %u failed: %d\n", done, err);
+		WRITE_ONCE(apple->wb_seq, done);
+	}
+	mutex_unlock(&apple->wb_lock);
+}
+
 static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx,
 				    u64 stream, u64 ctx_state)
 {
+	/* with a host write-out, no compute job may run during it */
+	unsigned int slots = apple->chip->write_out ? 1 : apple->chip->compute_slots;
 	u32 seq;
 	int err;
 
 	mutex_lock(&apple->submit_lock);
-	err = pvr_apple_wait(apple, apple->last_seq - (apple->chip->compute_slots - 1), 5000000);
+	err = pvr_apple_wait(apple, apple->last_seq - (slots - 1), 5000000);
 	if (!err && pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
 		err = pvr_apple_wait_idle(apple, 5000000);
 	if (err) {
@@ -1031,6 +1070,8 @@ static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_conte
 			pvr_apple_completed_seq(apple) + 1);
 		goto out_unlock;
 	}
+	if (apple->chip->write_out)
+		pvr_apple_write_out(apple);
 	pvr_apple_switch_vm(apple, vm_ctx);
 	seq = ++apple->last_seq;
 	apple->chip->write_compute(apple, seq, stream, ctx_state);
@@ -1535,8 +1576,13 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 	atomic64_inc(&apple->polls);
 	if (!apple->chip->events)
 		pvr_apple_ack_events(apple);
+	if (apple->chip->fault_recorded && !READ_ONCE(apple->fault) &&
+	    apple->chip->fault_recorded(apple))
+		pvr_apple_firmware_fault(apple);
 	if (atomic_xchg(&apple->fault_pending, 0))
 		pvr_apple_fault_pending(apple);
+	if (apple->chip->write_out && !list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))
+		pvr_apple_write_out(apple);
 	spin_lock_irq(&apple->fence_lock);
 	now = ktime_get();
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
@@ -1554,6 +1600,10 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 			if ((s32)(retired - done) < 0)
 				done = retired;
 		}
+		/* a compute job's fence waits for its write-out */
+		if (engine == APPLE_ENGINE_COMPUTE && apple->chip->write_out &&
+		    (s32)(done - READ_ONCE(apple->wb_seq)) > 0)
+			done = READ_ONCE(apple->wb_seq);
 		list_for_each_entry_safe(fence, tmp, &apple->pending[engine], node) {
 			if ((s32)(done - (u32)fence->base.seqno) < 0)
 				break;
@@ -2208,6 +2258,7 @@ static int pvr_apple_fw_start(struct pvr_apple *apple)
 {
 	apple->vm_root = pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx);
 	apple->last_seq = 0;
+	WRITE_ONCE(apple->wb_seq, 0);
 	apple->ta_seq = 0;
 	apple->frag_seq = 0;
 	apple->frag_events = 0;

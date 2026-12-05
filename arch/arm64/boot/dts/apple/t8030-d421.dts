@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Apple D421
+ *
+ * Copyright (c) 2026, Yuriy Havrylyuk <yhavry@gmail.com>
+ */
+/dts-v1/;
+
+#include "t8030.dtsi"
+#include "t8030-common.dtsi"
+#include "t8030-iphone.dtsi"
+#include "t8030-iphone11.dtsi"
+
+/ {
+	compatible = "apple,d421", "apple,t8030", "apple,arm-platform";
+	model = "Apple iPhone 11 Pro";
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		stdout-path = "serial0:115200n8";
+
+		framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by loader */
+
+			/* Format properties will be added by loader */
+			status = "disabled";
+		};
+	};
+};
+
+&{/soc} {
+	dsi@230400000 {
+		compatible = "apple,t8030-display-pipe-mipi";
+		reg = <0x2 0x30400000 0x0 0xc0000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		panel@0 {
+			compatible = "apple,d421-summit", "apple,summit";
+			reg = <0>;
+			max-brightness = <2047>;
+			default-brightness = <598>;
+		};
+	};
+};
+
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,hei";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,hei";
+};
+
+/* Firmware/D421_Multitouch.im4p; the panel's 1125 x 2436 pixels */
+&touchscreen {
+	compatible = "apple,d421-touchscreen";
+	firmware-name = "apple/d421-touch";
+	touchscreen-size-x = <1125>;
+	touchscreen-size-y = <2436>;
+};

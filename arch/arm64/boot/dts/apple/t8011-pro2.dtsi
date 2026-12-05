@@ -231,7 +231,7 @@
 			/* The boot loader adds this unit's ADT calibration table. */
 			/* A conservative window, not Apple's production limits. */
 			apple,pack-limits = <150 350 3400000 4200000 (-2000000) 2000000>;
-			/* 1.5 A only while the Lightning VBUS reads 4.75-5.5 V. */
+			/* Up to 1.5 A while Lightning VBUS stays in the 5 V window. */
 			input-current-limit-microamp = <1500000>;
 			io-channels = <&orion_vbus 0>;
 			io-channel-names = "vbus";
@@ -291,12 +291,17 @@
 &i2c2 {
 	status = "okay";
 
+	/*
+	 * The headphone jack codec, /arm-io/i2c2/audio-codec in the ADT.
+	 * Tip sense is inverted, as on Apple's other CS42L83 boards.
+	 */
 	jack_codec: audio-codec@48 {
 		compatible = "cirrus,cs42l83";
 		reg = <0x48>;
 		reset-gpios = <&pinctrl_ap 67 GPIO_ACTIVE_HIGH>;
 		interrupts-extended = <&pinctrl_ap 50 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
+		cirrus,ts-inv = <1>;
 		sound-name-prefix = "Jack";
 	};
 };
@@ -504,8 +509,9 @@
 	};
 };
 
-/* The Lightning charger sets the data role once the source is known. */
+/* The Lightning charger sets the data role and receives the USB host budget. */
 &usb2dev {
+	usb-psy-name = "lightning";
 	usb-role-switch;
 
 	port {

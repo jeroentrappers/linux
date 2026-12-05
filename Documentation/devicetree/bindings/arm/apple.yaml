@@ -82,6 +82,14 @@ description: |
   - iPhone 8 Plus
   - iPhone X
 
+  Devices based on the "A13" SoC:
+
+  - iPhone 11 Pro
+  - iPhone 11 Pro Max
+  - iPhone SE (2nd generation)
+  - iPhone 11
+  - iPad (9th generation)
+
   Devices based on the "M1" SoC:
 
   - Mac mini (M1, 2020)
@@ -312,6 +320,18 @@ properties:
           - enum:
               - apple,j420 # iPad Pro 4 (12.9-inch) (Wi-Fi)
           - const: apple,t8027
+          - const: apple,arm-platform
+
+      - description: Apple A13 SoC based platforms
+        items:
+          - enum:
+              - apple,d421 # iPhone 11 Pro
+              - apple,d431 # iPhone 11 Pro Max
+              - apple,d79 # iPhone SE (2nd generation)
+              - apple,j181 # iPad (Wi-Fi, 9th generation)
+              - apple,j182 # iPad (Cellular, 9th generation)
+              - apple,n104 # iPhone 11
+          - const: apple,t8030
           - const: apple,arm-platform
 
       - description: Apple M1 SoC based platforms

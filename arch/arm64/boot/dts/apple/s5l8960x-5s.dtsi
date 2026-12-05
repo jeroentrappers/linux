@@ -14,6 +14,10 @@
 / {
 	chassis-type = "handset";
 
+	aliases {
+		touchscreen0 = &touchscreen;	/* the loader copies the ADT calibration */
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -62,7 +66,7 @@
 &i2c0 {
 	status = "okay";
 
-	pmic@74 {
+	pmu: pmic@74 {
 		compatible = "apple,amber-pmic", "apple,i2c-pmic";
 		reg = <0x74>;
 		#address-cells = <1>;
@@ -89,6 +93,79 @@
 				};
 			};
 		};
+
+		/* ADT multi-touch function-power_ldo = pmuL(0x20e) */
+		touch_core: regulator-touch-core {
+			compatible = "apple,amber-touch-core-regulator";
+			regulator-name = "touch-core";
+		};
+	};
+
+	/* ADT display-pmu,chestnut @0x27: touch function-power_ana = dpLE(0x302) */
+	display-pmu@27 {
+		compatible = "apple,chestnut-pmic";
+		reg = <0x27>;
+
+		touch_ana: regulator-touch-hv {
+			compatible = "apple,chestnut-touch-hv-regulator";
+			regulator-name = "touch-analog";
+		};
+	};
+};
+
+/*
+ * The touchscreen: an N1 on SPI1, the N51 ADT's /arm-io/spi1/multi-touch
+ * (multi-touch,n51): chip select GPIO 71 (SPI1's own), attention GPIO 22,
+ * reset GPIO 23, the PWM's 32768 Hz touch clock, the analog supply on the
+ * Chestnut and the LDO on the D2045. N51 and N53 share one kernelcache in
+ * iOS 12.5.8, whose only 5s touch personality matches multi-touch,n51, and
+ * identical N51.mtprops and N53.mtprops (C1F57,3).
+ */
+&touchclk {
+	status = "okay";
+};
+
+&spi1 {
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,n51-touchscreen";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		interrupts-extended = <&pinctrl 22 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pinctrl 23 GPIO_ACTIVE_LOW>;
+		ana-supply = <&touch_ana>;
+		core-supply = <&touch_core>;
+		clocks = <&touchclk>;
+		firmware-name = "apple/n51-fwstart.z2fw";
+		touchscreen-size-x = <640>;
+		touchscreen-size-y = <1136>;
+	};
+};
+
+/ {
+	/*
+	 * The BCM43342 Wi-Fi radio on HSIC (the N51 ADT's
+	 * /arm-io/usb-complex/usb-ehci1/wlan, module 'chardonnay', /product
+	 * wifi-chipset 43342): EHCI1 root port 1, its HSIC PHY at usb-complex
+	 * +0x60, HOST_READY on GPIO 166, DEVICE_READY on GPIO 167 and the
+	 * reset on the D2045's GPIO 10 (function-device_reset), as on the iPad
+	 * mini 2 but for the pins and the PMIC. Its boot ROM enumerates as
+	 * 0a5c:bd21 (N51, 2026-12-04). apple-a7-wlan owns it.
+	 */
+	wifi@20c000060 {
+		compatible = "apple,s5l8960x-hsic-wlan";
+		reg = <0x2 0x0c000060 0x0 0x10>, <0x2 0x0c400000 0x0 0x10000>;
+		reg-names = "phy", "ehci";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 165 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_hsic2_phy>;
+		apple,ehci-port = <1>;
+		apple,pmu-reset = <&pmu 10>;
+		apple,rom-chip = <43342>;
+		apple,usb-pid = <0xbd21>;
+		host-ready-gpios = <&pinctrl 166 GPIO_ACTIVE_HIGH>;
+		device-ready-gpios = <&pinctrl 167 GPIO_ACTIVE_HIGH>;
 	};
 };
 

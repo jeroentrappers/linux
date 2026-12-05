@@ -21,13 +21,19 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/gfp_types.h>
+#include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/lockdep.h>
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/scatterlist.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/stddef.h>
+
+/* LRU order is reclaim policy only; refresh at most this often per VM. */
+#define PVR_VM_LRU_REFRESH_JIFFIES msecs_to_jiffies(250)
 
 /**
  * DOC: Memory context
@@ -57,6 +63,12 @@ struct pvr_vm_context {
 
 	/* Latest published job retirement, updated under lock when checking idle. */
 	ktime_t last_retired;
+
+	/* jiffies after which a submit refreshes LRU recency of all VM BOs. */
+	unsigned long lru_next;
+	/* Latched by pvr_vm_submit_lock(): what this submit prepares and validates. */
+	bool submit_lru_refresh;
+	bool submit_restore;
 
 	/**
 	 * @pins: Ranges that map and unmap requests must leave alone, as
@@ -629,6 +641,7 @@ pvr_vm_create_context(struct pvr_device *pvr_dev, bool is_userspace_context)
 
 	mutex_init(&vm_ctx->lock);
 	vm_ctx->last_retired = ktime_get();
+	vm_ctx->lru_next = jiffies;
 	INIT_LIST_HEAD(&vm_ctx->pins);
 	kref_init(&vm_ctx->ref_count);
 	atomic_inc(&pvr_dev->live.vm_ctxs);	/* until pvr_vm_context_release() */
@@ -1641,6 +1654,10 @@ bool pvr_vm_evict_bo(struct drm_gem_object *obj, unsigned int idle_ms,
 			*reason = 10;
 			goto unlock;
 		}
+		/* Submit's fast path relies on evict-list adds happening only
+		 * under vm->lock (pvr_vm_has_evicted()).
+		 */
+		lockdep_assert_held(&vm->lock);
 		/* On any partial failure keep pages and validate all cleared VAs. */
 		if (!vm_bo->evicted)
 			drm_gpuvm_bo_evict(vm_bo, true);
@@ -1674,9 +1691,25 @@ unlock:
 	return success;
 }
 
+/* Adds happen only in pvr_vm_evict_bo() with @lock held, so an empty list
+ * stays empty while the caller holds @lock.
+ */
+static bool pvr_vm_has_evicted(struct pvr_vm_context *vm)
+{
+	bool ret;
+
+	lockdep_assert_held(&vm->lock);
+	spin_lock(&vm->gpuvm_mgr.evict.lock);
+	ret = !list_empty(&vm->gpuvm_mgr.evict.list);
+	spin_unlock(&vm->gpuvm_mgr.evict.lock);
+	return ret;
+}
+
 int pvr_vm_submit_lock(struct pvr_vm_context *vm, struct mutex *nest)
 {
 	mutex_lock_nest_lock(&vm->lock, nest);
+	vm->submit_lru_refresh = time_after_eq(jiffies, vm->lru_next);
+	vm->submit_restore = pvr_vm_has_evicted(vm);
 	return 0;
 }
 
@@ -1689,12 +1722,61 @@ void pvr_vm_submit_unlock(struct pvr_vm_context *vm)
 	mutex_unlock(&vm->lock);
 }
 
+static int pvr_vm_prepare_evicted(struct pvr_vm_context *vm,
+				  struct drm_exec *exec)
+{
+	struct drm_gpuvm *gpuvm = &vm->gpuvm_mgr;
+	struct drm_gem_object **objs;
+	struct drm_gpuvm_bo *vm_bo;
+	unsigned int cap = 0, count = 0;
+	int err = 0;
+
+	lockdep_assert_held(&vm->lock);
+
+	spin_lock(&gpuvm->evict.lock);
+	list_for_each_entry(vm_bo, &gpuvm->evict.list, list.entry.evict)
+		cap++;
+	spin_unlock(&gpuvm->evict.lock);
+
+	if (!cap)
+		return 0;
+
+	objs = kvmalloc_array(cap, sizeof(*objs), GFP_KERNEL);
+	if (!objs)
+		return -ENOMEM;
+
+	spin_lock(&gpuvm->evict.lock);
+	list_for_each_entry(vm_bo, &gpuvm->evict.list, list.entry.evict) {
+		if (WARN_ON_ONCE(count >= cap)) {
+			err = -ENOMEM;
+			break;
+		}
+		if (!kref_read(&vm_bo->kref))
+			continue;
+		drm_gem_object_get(vm_bo->obj);
+		objs[count++] = vm_bo->obj;
+	}
+	spin_unlock(&gpuvm->evict.lock);
+
+	for (unsigned int i = 0; !err && i < count; i++)
+		err = drm_exec_lock_obj(exec, objs[i]);
+
+	for (unsigned int i = 0; i < count; i++)
+		drm_gem_object_put(objs[i]);
+	kvfree(objs);
+	return err;
+}
+
 int pvr_vm_prepare_objects(struct pvr_vm_context *vm, struct drm_exec *exec)
 {
 	lockdep_assert_held(&vm->lock);
-	/* PowerVR does not register extobjs. Prepare its actual VA tree instead. */
-	return drm_gpuvm_prepare_range(&vm->gpuvm_mgr, exec, 0,
-				      vm->gpuvm_mgr.mm_range, 0);
+	if (vm->submit_lru_refresh)
+		/* LRU refresh needs every mapped BO locked (no extobjs). */
+		return drm_gpuvm_prepare_range(&vm->gpuvm_mgr, exec, 0,
+					       vm->gpuvm_mgr.mm_range, 0);
+	if (vm->submit_restore)
+		return pvr_vm_prepare_evicted(vm, exec);
+	return 0;
 }
 
 static int pvr_vm_bo_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
@@ -1729,14 +1811,38 @@ static int pvr_vm_bo_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
 			return -ENOMEM;
 		pva->evicted = false;
 	}
-	/* A failed flush leaves vm_bo evicted, so a retry must flush again. */
-	pvr_mmu_flush_request_all(vm->pvr_dev);
-	if (pvr_mmu_flush_exec(vm->pvr_dev, false))
-		return -ENOMEM;
-	drm_gpuvm_bo_evict(vm_bo, false);
-	pvr_gem_lru_update_locked(bo);
-	atomic64_inc(&vm->pvr_dev->gem_reclaim.restores);
 	return 0;
+}
+
+static void pvr_vm_finish_validate(struct pvr_vm_context *vm, bool update_lru)
+{
+	struct drm_gpuvm *gpuvm = &vm->gpuvm_mgr;
+
+	lockdep_assert_held(&vm->lock);
+
+	for (;;) {
+		struct drm_gpuvm_bo *vm_bo = NULL;
+
+		spin_lock(&gpuvm->evict.lock);
+		while (!list_empty(&gpuvm->evict.list)) {
+			vm_bo = list_first_entry(&gpuvm->evict.list,
+						 struct drm_gpuvm_bo,
+						 list.entry.evict);
+			if (kref_get_unless_zero(&vm_bo->kref))
+				break;
+			list_del_init(&vm_bo->list.entry.evict);
+			vm_bo = NULL;
+		}
+		spin_unlock(&gpuvm->evict.lock);
+		if (!vm_bo)
+			break;
+
+		drm_gpuvm_bo_evict(vm_bo, false);
+		if (update_lru)
+			pvr_gem_lru_update_locked(gem_to_pvr_gem(vm_bo->obj));
+		atomic64_inc(&vm->pvr_dev->gem_reclaim.restores);
+		drm_gpuvm_bo_put(vm_bo);
+	}
 }
 
 int pvr_vm_validate(struct pvr_vm_context *vm, struct drm_exec *exec)
@@ -1745,13 +1851,34 @@ int pvr_vm_validate(struct pvr_vm_context *vm, struct drm_exec *exec)
 	int err;
 
 	lockdep_assert_held(&vm->lock);
-	err = drm_gpuvm_validate(&vm->gpuvm_mgr, exec);
-	if (err) {
-		atomic64_inc(&vm->pvr_dev->gem_reclaim.restore_fail);
+	if (vm->submit_restore) {
+		err = drm_gpuvm_validate(&vm->gpuvm_mgr, exec);
+		if (err) {
+			atomic64_inc(&vm->pvr_dev->gem_reclaim.restore_fail);
+			return -ENOMEM;
+		}
+		if (pvr_vm_has_evicted(vm)) {
+			/* A failed flush leaves vm_bos evicted, so a retry must flush again. */
+			pvr_mmu_flush_request_all(vm->pvr_dev);
+			if (pvr_mmu_flush_exec(vm->pvr_dev, false)) {
+				atomic64_inc(&vm->pvr_dev->gem_reclaim.restore_fail);
+				return -ENOMEM;
+			}
+			pvr_vm_finish_validate(vm, !vm->submit_lru_refresh);
+		}
+		vm->submit_restore = false;
+	} else if (WARN_ON_ONCE(pvr_vm_has_evicted(vm))) {
+		/* Invariant: nothing was evicted, and nothing can be while we hold @lock. */
 		return -ENOMEM;
 	}
-	drm_gpuvm_for_each_va(va, &vm->gpuvm_mgr)
-		if (va->gem.obj)
-			pvr_gem_lru_update_locked(gem_to_pvr_gem(va->gem.obj));
+
+	if (vm->submit_lru_refresh) {
+		drm_gpuvm_for_each_va(va, &vm->gpuvm_mgr)
+			if (va->gem.obj)
+				pvr_gem_lru_update_locked(gem_to_pvr_gem(va->gem.obj));
+		vm->lru_next = jiffies + PVR_VM_LRU_REFRESH_JIFFIES;
+		/* Nothing after validation needs BO reservations (only VM, ctx, hwrt). */
+		vm->submit_lru_refresh = false;
+	}
 	return 0;
 }

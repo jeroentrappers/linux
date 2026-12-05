@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Apple D2365 (Angel) direct PMIC shutdown. */
+/* Apple D2089 (Anya) and D2365 (Angel) direct PMIC shutdown. */
 
 #include <linux/bits.h>
 #include <linux/delay.h>
@@ -15,14 +15,41 @@
 #include <linux/reboot.h>
 #include <linux/regmap.h>
 
+#define APPLE_PMIC_EVENT_COUNT_MAX	30
+#define APPLE_PMIC_STANDBY_REQUEST	BIT(0)
+#define APPLE_PMIC_RTC_NO_ALARM		0x01
+#define APPLE_PMIC_BOOT_SOURCE_FLAGS	0x90
+
+/*
+ * D2089 (Anya, A7 iPads), as iOS 12.5.8 AppleD2089PMU shuts down
+ * (_shutdownGated): the GPIO driver's 14 event bytes at 0x50 and masks at
+ * 0x70, the RTC alarm control at 0x5c4, the shutdown state at 0x4001 and
+ * 0x4003, the boot state at 0x400f, of which it keeps 0x2f, and the standby
+ * request at 0x10. The GPIO wake of an input line (configuration 0x60 and
+ * up) is bit 1. Bit 0 of 0x60 is the charger's live connection state.
+ */
+#define D2089_EVENTS		0x0050
+#define D2089_EVENT_MASK		0x0070
+#define D2089_EVENT_COUNT	14
+#define D2089_SOURCE_STATUS	0x0060
+#define D2089_SOURCE_ATTACHED	BIT(0)
+#define D2089_STANDBY		0x0010
+#define D2089_RTC_CONTROL	0x05c4
+#define D2089_GPIO_CONFIG	0x0400
+#define D2089_GPIO_COUNT		17
+#define D2089_GPIO_INPUT		0x60
+#define D2089_GPIO_WAKE		BIT(1)
+#define D2089_SHUTDOWN_STATE	0x4001
+#define D2089_SHUTDOWN_FLAGS	0x4003
+#define D2089_BOOT_STATE		0x400f
+#define D2089_BOOT_PRESERVE	0x2f
+
 #define D2365_EVENTS		0x0140
 #define D2365_EVENT_MASK		0x01c0
 #define D2365_EVENT_COUNT	30
 #define D2365_SOURCE_STATUS	0x018a
 #define D2365_STANDBY		0x0400
-#define D2365_STANDBY_REQUEST	BIT(0)
 #define D2365_RTC_CONTROL	0x0500
-#define D2365_RTC_NO_ALARM	0x01
 #define D2365_GPIO_PAIRS		0x0900
 #define D2365_GPIO_PAIR_COUNT	18
 #define D2365_GPIO_COUNT		24
@@ -30,10 +57,24 @@
 #define D2365_SHUTDOWN_FLAGS	0x5003
 #define D2365_BOOT_STATE		0x500f
 #define D2365_BOOT_PRESERVE	0x27
-#define D2365_BOOT_SOURCE_FLAGS	0x90
+
+struct apple_d2365_poweroff;
 
 struct apple_d2365_poweroff_data {
-	u8 event_mask[D2365_EVENT_COUNT];
+	const char *event_provider;
+	unsigned int events;
+	unsigned int event_mask_reg;
+	unsigned int event_count;
+	u8 event_mask[APPLE_PMIC_EVENT_COUNT_MAX];
+	unsigned int source_status;
+	unsigned int source_mask;
+	unsigned int standby;
+	unsigned int rtc_control;
+	unsigned int shutdown_state;
+	unsigned int shutdown_flags;
+	unsigned int boot_state;
+	unsigned int boot_preserve;
+	int (*gpio_prepare)(struct apple_d2365_poweroff *pmic);
 };
 
 struct apple_d2365_poweroff {
@@ -52,15 +93,47 @@ static int apple_d2365_boot_state(struct apple_d2365_poweroff *pmic)
 	unsigned int value;
 	int ret;
 
-	ret = regmap_read(pmic->regmap, D2365_BOOT_STATE, &value);
+	ret = regmap_read(pmic->regmap, pmic->data->boot_state, &value);
 	if (ret)
 		return ret;
 
-	value &= D2365_BOOT_PRESERVE;
+	value &= pmic->data->boot_preserve;
 	if (pmic->restart)
-		value |= D2365_BOOT_SOURCE_FLAGS;
+		value |= APPLE_PMIC_BOOT_SOURCE_FLAGS;
 
-	return regmap_write(pmic->regmap, D2365_BOOT_STATE, value);
+	return regmap_write(pmic->regmap, pmic->data->boot_state, value);
+}
+
+static int apple_d2365_source_attached(struct apple_d2365_poweroff *pmic,
+				       bool *attached)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(pmic->regmap, pmic->data->source_status, &status);
+	if (ret)
+		return ret;
+
+	*attached = status & pmic->data->source_mask;
+	return 0;
+}
+
+static int apple_d2089_gpio_prepare(struct apple_d2365_poweroff *pmic)
+{
+	u8 config[D2089_GPIO_COUNT];
+	int i, ret;
+
+	ret = regmap_bulk_read(pmic->regmap, D2089_GPIO_CONFIG,
+			       config, sizeof(config));
+	if (ret)
+		return ret;
+
+	for (i = 0; i < sizeof(config); i++)
+		if (config[i] >= D2089_GPIO_INPUT)
+			config[i] &= ~D2089_GPIO_WAKE;
+
+	return regmap_bulk_write(pmic->regmap, D2089_GPIO_CONFIG,
+				 config, sizeof(config));
 }
 
 static int apple_d2365_gpio_prepare(struct apple_d2365_poweroff *pmic)
@@ -117,32 +190,33 @@ static int apple_d2365_gpio_prepare(struct apple_d2365_poweroff *pmic)
 /* All transactions run before syscore/IRQ teardown, while I2C may sleep. */
 static int apple_d2365_shutdown_sequence(struct apple_d2365_poweroff *pmic)
 {
-	u8 events[D2365_EVENT_COUNT];
+	const struct apple_d2365_poweroff_data *data = pmic->data;
+	u8 events[APPLE_PMIC_EVENT_COUNT_MAX];
 	union power_supply_propval online;
-	unsigned int status;
+	bool attached;
 	int ret;
 
 	/* Events acknowledge on read, not by writing zeroes. */
-	ret = regmap_bulk_read(pmic->regmap, D2365_EVENTS,
-			       events, sizeof(events));
+	ret = regmap_bulk_read(pmic->regmap, data->events,
+			       events, data->event_count);
 	if (ret)
 		return ret;
 
-	ret = regmap_bulk_write(pmic->regmap, D2365_EVENT_MASK,
-				pmic->data->event_mask, D2365_EVENT_COUNT);
+	ret = regmap_bulk_write(pmic->regmap, data->event_mask_reg,
+				data->event_mask, data->event_count);
 	if (ret)
 		return ret;
 
 	/* Normal shutdown, without a scheduled RTC/UPO wake alarm. */
-	ret = regmap_write(pmic->regmap, D2365_RTC_CONTROL, D2365_RTC_NO_ALARM);
+	ret = regmap_write(pmic->regmap, data->rtc_control, APPLE_PMIC_RTC_NO_ALARM);
 	if (ret)
 		return ret;
 
-	ret = regmap_write(pmic->regmap, D2365_SHUTDOWN_STATE, 0);
+	ret = regmap_write(pmic->regmap, data->shutdown_state, 0);
 	if (ret)
 		return ret;
 
-	ret = regmap_write(pmic->regmap, D2365_SHUTDOWN_FLAGS, 0);
+	ret = regmap_write(pmic->regmap, data->shutdown_flags, 0);
 	if (ret)
 		return ret;
 
@@ -151,20 +225,20 @@ static int apple_d2365_shutdown_sequence(struct apple_d2365_poweroff *pmic)
 		return ret;
 
 	/* Recheck live source status after the shutdown bookkeeping. */
-	ret = regmap_read(pmic->regmap, D2365_SOURCE_STATUS, &status);
+	ret = apple_d2365_source_attached(pmic, &attached);
 	if (ret)
 		return ret;
-	if (status) {
+	if (attached) {
 		pmic->restart = true;
 		return apple_d2365_boot_state(pmic);
 	}
 
-	ret = apple_d2365_gpio_prepare(pmic);
+	ret = data->gpio_prepare(pmic);
 	if (ret)
 		return ret;
 
-	ret = regmap_bulk_read(pmic->regmap, D2365_EVENTS,
-			       events, sizeof(events));
+	ret = regmap_bulk_read(pmic->regmap, data->events,
+			       events, data->event_count);
 	if (ret)
 		return ret;
 
@@ -173,10 +247,10 @@ static int apple_d2365_shutdown_sequence(struct apple_d2365_poweroff *pmic)
 					&online);
 	if (ret)
 		return ret;
-	ret = regmap_read(pmic->regmap, D2365_SOURCE_STATUS, &status);
+	ret = apple_d2365_source_attached(pmic, &attached);
 	if (ret)
 		return ret;
-	if (online.intval || status) {
+	if (online.intval || attached) {
 		pmic->restart = true;
 		return apple_d2365_boot_state(pmic);
 	}
@@ -184,8 +258,8 @@ static int apple_d2365_shutdown_sequence(struct apple_d2365_poweroff *pmic)
 	/* Force the command write even if a previous request bit remains set. */
 	/* A failed transfer can still reach the PMIC; never retry the request. */
 	pmic->standby_transaction_attempted = true;
-	ret = regmap_write_bits(pmic->regmap, D2365_STANDBY,
-				D2365_STANDBY_REQUEST, D2365_STANDBY_REQUEST);
+	ret = regmap_write_bits(pmic->regmap, data->standby,
+				APPLE_PMIC_STANDBY_REQUEST, APPLE_PMIC_STANDBY_REQUEST);
 	if (!ret)
 		pmic->standby_acknowledged = true;
 
@@ -196,17 +270,17 @@ static int apple_d2365_shutdown_sequence(struct apple_d2365_poweroff *pmic)
 static int apple_d2365_restart_prepare(struct sys_off_data *off)
 {
 	struct apple_d2365_poweroff *pmic = off->cb_data;
-	u8 events[D2365_EVENT_COUNT];
+	u8 events[APPLE_PMIC_EVENT_COUNT_MAX];
 	int ret;
 
 	apple_d2365_gpio_quiesce(pmic->event_dev);
-	ret = regmap_bulk_read(pmic->regmap, D2365_EVENTS,
-			       events, sizeof(events));
+	ret = regmap_bulk_read(pmic->regmap, pmic->data->events,
+			       events, pmic->data->event_count);
 	if (ret)
 		dev_err(pmic->dev, "restart event acknowledgement failed: %d\n", ret);
 
 	/* Attempt both operations, even if the event read failed. */
-	ret = regmap_write(pmic->regmap, D2365_SHUTDOWN_STATE, 0);
+	ret = regmap_write(pmic->regmap, pmic->data->shutdown_state, 0);
 	if (ret)
 		dev_err(pmic->dev, "restart boot-stage clear failed: %d\n", ret);
 
@@ -217,7 +291,7 @@ static int apple_d2365_poweroff_prepare(struct sys_off_data *off)
 {
 	struct apple_d2365_poweroff *pmic = off->cb_data;
 	union power_supply_propval online;
-	unsigned int status;
+	bool attached;
 	int ret;
 
 	apple_d2365_gpio_quiesce(pmic->event_dev);
@@ -232,10 +306,10 @@ static int apple_d2365_poweroff_prepare(struct sys_off_data *off)
 		goto fail;
 
 	/* The supply's cached state alone can miss a just-attached cable. */
-	ret = regmap_read(pmic->regmap, D2365_SOURCE_STATUS, &status);
+	ret = apple_d2365_source_attached(pmic, &attached);
 	if (ret)
 		goto fail;
-	pmic->restart = online.intval != 0 || status != 0;
+	pmic->restart = online.intval != 0 || attached;
 
 	ret = apple_d2365_shutdown_sequence(pmic);
 	if (ret)
@@ -273,17 +347,51 @@ static int apple_d2365_poweroff_final(struct sys_off_data *off)
 	return NOTIFY_DONE;
 }
 
-/* D2365 shutdown event masks; these are not an all-masked bitmap. */
+static const struct apple_d2365_poweroff_data apple_d2089_data = {
+	.event_provider = "apple,d2089-pmic-gpio",
+	.events = D2089_EVENTS,
+	.event_mask_reg = D2089_EVENT_MASK,
+	.event_count = D2089_EVENT_COUNT,
+	.event_mask = {
+		0xf2, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xfe, 0x00, 0x00,
+	},
+	.source_status = D2089_SOURCE_STATUS,
+	.source_mask = D2089_SOURCE_ATTACHED,
+	.standby = D2089_STANDBY,
+	.rtc_control = D2089_RTC_CONTROL,
+	.shutdown_state = D2089_SHUTDOWN_STATE,
+	.shutdown_flags = D2089_SHUTDOWN_FLAGS,
+	.boot_state = D2089_BOOT_STATE,
+	.boot_preserve = D2089_BOOT_PRESERVE,
+	.gpio_prepare = apple_d2089_gpio_prepare,
+};
+
 static const struct apple_d2365_poweroff_data apple_d2365_data = {
+	.event_provider = "apple,d2365-pmic-gpio",
+	.events = D2365_EVENTS,
+	.event_mask_reg = D2365_EVENT_MASK,
+	.event_count = D2365_EVENT_COUNT,
+	/* D2365 shutdown event masks; these are not an all-masked bitmap. */
 	.event_mask = {
 		0xff, 0xff, 0xfe, 0xff, 0xff, 0xf0, 0xff, 0xff,
 		0xff, 0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 	},
+	.source_status = D2365_SOURCE_STATUS,
+	.source_mask = 0xff,
+	.standby = D2365_STANDBY,
+	.rtc_control = D2365_RTC_CONTROL,
+	.shutdown_state = D2365_SHUTDOWN_STATE,
+	.shutdown_flags = D2365_SHUTDOWN_FLAGS,
+	.boot_state = D2365_BOOT_STATE,
+	.boot_preserve = D2365_BOOT_PRESERVE,
+	.gpio_prepare = apple_d2365_gpio_prepare,
 };
 
 static const struct of_device_id apple_d2365_poweroff_of_match[] = {
+	{ .compatible = "apple,d2089-poweroff", .data = &apple_d2089_data },
 	{ .compatible = "apple,d2365-poweroff", .data = &apple_d2365_data },
 	{ }
 };
@@ -304,7 +412,7 @@ static int apple_d2365_get_event_provider(struct device *dev,
 	int ret;
 
 	node = of_get_compatible_child(dev->parent->of_node,
-				       "apple,d2365-pmic-gpio");
+				       pmic->data->event_provider);
 	if (!node)
 		return dev_err_probe(dev, -ENODEV, "no PMIC event provider\n");
 	provider = of_find_device_by_node(node);
@@ -444,6 +552,6 @@ static struct platform_driver apple_d2365_poweroff_driver = {
 };
 module_platform_driver(apple_d2365_poweroff_driver);
 
-MODULE_DESCRIPTION("Apple D2365 PMIC direct power-off driver");
+MODULE_DESCRIPTION("Apple D2089 and D2365 PMIC direct power-off driver");
 MODULE_AUTHOR("Stuart Fraser <me@stuartfraser.ca>");
 MODULE_LICENSE("GPL");
