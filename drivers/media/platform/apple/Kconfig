@@ -15,3 +15,16 @@ config VIDEO_APPLE_ISP_T7000
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called apple-isp.
+
+config VIDEO_APPLE_VXD_T7000
+	tristate "Apple A8 (T7000) VXD video decoder bring-up driver"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on OF && ARM64
+	help
+	  Bring-up module for the Imagination MSVDX video decoder of the Apple
+	  A8 (T7000, iPhone 6). It boots the decoder's MTX firmware
+	  (apple/vxd-t7000.bin, extracted by the user from their own iOS
+	  kernelcache) on request through debugfs. No V4L2 interface yet.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called apple-vxd-t7000.

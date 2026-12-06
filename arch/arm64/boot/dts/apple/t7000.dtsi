@@ -137,6 +137,23 @@
 		 * ApplePMGR configures on every GFX power-on (ADT pmgr bridge-settings-10/-11). Bring-up only
 		 * (drivers/gpu/drm/apple-g4p); the power-up sequence is not complete yet.
 		 */
+		/*
+		 * Video decoder: Imagination MSVDX + MTX firmware (AppleVXD393, ADT vxd: vxd-version 5); its own MMU,
+		 * no DART. ApplePMGR writes bridge-settings-5 on power-on (as for the GPU's bridges 10 / 11).
+		 */
+		vxd: video-decoder@207f00000 {
+			compatible = "apple,t7000-vxd";
+			reg = <0x2 0x07f00000 0x0 0x100000>,
+			      <0x2 0x07e00000 0x0 0x31000>;
+			reg-names = "vxd", "bridge";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0x78 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec>;
+			apple,bridge-settings = <0x14 0x80010004>, <0x1000 0xc00f000f>, <0x1004 0xc0010004>,
+						<0x30004 0x1000>, <0x30018 0x01234567>, <0x3001c 0x89abcdef>,
+						<0x30020 0x01234567>, <0x30024 0x89abcd0f>;
+		};
+
 		gpu: gpu@201000000 {
 			compatible = "apple,t7000-g4p";
 			reg = <0x2 0x01000000 0x0 0x100000>,
