@@ -51,6 +51,7 @@ struct ave_variant {
 	u8 pd_on[5];		/* power domain indices, in power-on order */
 	u8 n_pds;
 	bool encode;		/* INIT / ENCODE known: register the video device */
+	bool codec_word;	/* the command header has a codec word at +0xc (AVE2) */
 };
 
 extern const struct ave_variant ave_t8010, ave_s8000;

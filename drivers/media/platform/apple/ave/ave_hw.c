@@ -93,6 +93,17 @@ enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
 #define ANS_COMPLETE		0xe08
 #define ANS_SLICE		0xe09
 #define STATUS_OK		0xee0000
+/* AppleAVEH8 (s8000): its own ids, and no codec word in the header */
+#define H8_CMD_CONFIG		0x000
+#define H8_CMD_STOP		0xe06
+#define H8_CMD_POWERDOWN	0xe08
+#define H8_ANS_CONFIG		0xe0a
+#define H8_ANS_STOP		0xe0e
+#define H8_ANS_COMPLETE		0xe0f
+#define H8_PLANE_STOP		6
+#define H8_PLANE_POWERDOWN	7
+#define H8_HDR_SIZE		0x14
+#define H8_CONFIG_SIZE		0x24
 #define PLANE_CONFIG		10
 #define PLANE_START		11
 #define PLANE_STOP		13
@@ -876,9 +887,15 @@ static unsigned int service_answers(struct ave_hw *hw, struct ave_answer *a, uns
 		if (rec) {
 			a[got].id = get_unaligned_le16(rec + 4);
 			a[got].client = get_unaligned_le32(rec + 8);
-			a[got].plane = get_unaligned_le32(rec + 0x10);
-			a[got].status = get_unaligned_le32(rec + (a[got].id == ANS_COMPLETE ?
-								  0x20 : 0x18));
+			if (hw->var->codec_word) {
+				a[got].plane = get_unaligned_le32(rec + 0x10);
+				a[got].status = get_unaligned_le32(rec + (a[got].id == ANS_COMPLETE ?
+									  0x20 : 0x18));
+			} else {
+				a[got].plane = get_unaligned_le32(rec + 0xc);
+				a[got].status = get_unaligned_le32(rec + (a[got].id == H8_ANS_COMPLETE ?
+									  0x18 : 0x14));
+			}
 			dev_dbg(hw->dev, "answer %#x plane %u status %#x\n", a[got].id,
 				a[got].plane, a[got].status);
 			got++;
@@ -913,7 +930,17 @@ static void ave_service(struct ave_hw *hw)
 		mutex_unlock(&hw->ipc_lock);
 
 		for (i = 0; i < n; i++) {
-			if (a[i].id == ANS_ENCODE) {
+			if (!hw->var->encode) {
+				/* the A8/A9: only the command waited for, so far */
+				if (a[i].id == READ_ONCE(hw->wait_id)) {
+					WRITE_ONCE(hw->wait_status, a[i].status);
+					WRITE_ONCE(hw->wait_id, 0);
+					complete(&hw->done);
+				} else {
+					dev_warn(hw->dev, "unexpected answer %#x (status %#x)\n",
+						 a[i].id, a[i].status);
+				}
+			} else if (a[i].id == ANS_ENCODE) {
 				spin_lock(&hw->ans_lock);
 				if (hw->ans_count < ARRAY_SIZE(hw->ans)) {
 					unsigned int k = (hw->ans_head + hw->ans_count++) %
@@ -1024,6 +1051,15 @@ static void ave_cmd_header(u8 *cmd, u16 id, u32 client, u32 codec, u32 plane, u3
 	put_unaligned_le32(key, cmd + 0x14);
 }
 
+/* AppleAVEH8's header: no codec word, so plane and key sit 4 bytes lower */
+static void h8_cmd_header(u8 *cmd, u16 id, u32 client, u32 plane, u32 key)
+{
+	put_unaligned_le16(id, cmd + 4);
+	put_unaligned_le32(client, cmd + 8);
+	put_unaligned_le32(plane, cmd + 0xc);
+	put_unaligned_le32(key, cmd + 0x10);
+}
+
 /* a command and its answer (hw->lock held) */
 static int ave_cmd_sync(struct ave_hw *hw, const void *cmd, u32 len, u16 answer,
 			unsigned int timeout_ms)
@@ -1069,6 +1105,7 @@ const struct ave_variant ave_t8010 = {
 	.pd_on = { PD_SYS, PD_PIPE4, PD_PIPE5, PD_ME0, PD_ME1 },
 	.n_pds = 5,
 	.encode = true,
+	.codec_word = true,
 };
 
 /* sys, pipe, me0, me1 (AppleAVEH8: the CPU reaches 768 MiB) */
@@ -1148,14 +1185,16 @@ static void ave_unboot(struct ave_hw *hw)
 {
 	u32 v;
 
-	/* the A8/A9's commands are not written yet: only its CPU is stopped */
-	if (hw->booted && hw->powered && hw->var->encode) {
+	if (hw->booted && hw->powered) {
 		u8 cmd[HDR_SIZE] = {};
 
-		ave_cmd_header(cmd, CMD_POWERDOWN, CLIENT_POWERDOWN, CODEC_AVC, PLANE_POWERDOWN,
-			       0x7fffffff);
+		if (hw->var->codec_word)
+			ave_cmd_header(cmd, CMD_POWERDOWN, CLIENT_POWERDOWN, CODEC_AVC,
+				       PLANE_POWERDOWN, 0x7fffffff);
+		else
+			h8_cmd_header(cmd, H8_CMD_POWERDOWN, 0, H8_PLANE_POWERDOWN, 0x7fffffff);
 		mb_wr(hw, MB_SCRATCH(0), 0);
-		if (!ave_post(hw, cmd, sizeof(cmd)) &&
+		if (!ave_post(hw, cmd, hw->var->codec_word ? HDR_SIZE : H8_HDR_SIZE) &&
 		    readl_poll_timeout(hw->mbox + MB_SCRATCH(0), v, v == MAGIC_HOST, 1000, 220000))
 			dev_warn(hw->dev, "no answer to POWERDOWN\n");
 	}
@@ -3661,6 +3700,24 @@ int ave_hw_boot_check(struct ave_dev *ave)
 		ave_service(hw);
 		dev_info(hw->dev, "firmware up: %u channels, window %zu MiB\n", hw->n_chan,
 			 hw->win_size >> 20);
+		if (!hw->var->codec_word) {
+			u8 cfg[H8_CONFIG_SIZE] = {}, stop[H8_HDR_SIZE] = {};
+			int r;
+
+			/* iOS's CONFIG: useMCPUs, transcode overlap, the PMGR page, cadence */
+			h8_cmd_header(cfg, H8_CMD_CONFIG, 0, 0, 0);
+			cfg[0x15] = 1;
+			cfg[0x16] = 1;
+			put_unaligned_le32(lower_32_bits(hw->pmgr_iova), cfg + 0x18);
+			put_unaligned_le32(0x418937, cfg + 0x1c);
+			r = ave_cmd_sync(hw, cfg, sizeof(cfg), H8_ANS_CONFIG, 2000);
+			dev_info(hw->dev, "CONFIG: %d\n", r);
+			h8_cmd_header(stop, H8_CMD_STOP, 0, H8_PLANE_STOP, 0x7fffffff);
+			r = ave_cmd_sync(hw, stop, sizeof(stop), H8_ANS_STOP, 2000);
+			dev_info(hw->dev, "STOP: %d\n", r);
+			msleep(100);
+			ave_service(hw);
+		}
 		ave_unboot(hw);
 		ave_power_off(hw);
 		ave_release(hw);
