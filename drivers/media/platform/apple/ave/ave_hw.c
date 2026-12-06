@@ -689,9 +689,7 @@ struct ave_hw {
  */
 unsigned int ave_hw_max_inflight(const struct ave_ctx *ctx)
 {
-	/* AppleAVEH8: one picture at a time, so far */
-	if (!ctx->ave->hw->var->codec_word ||
-	    ctx->params.bframes || READ_ONCE(ctx->ave->hw->n_sessions) > 1)
+	if (ctx->params.bframes || READ_ONCE(ctx->ave->hw->n_sessions) > 1)
 		return 1;
 	return AVE_MAX_INFLIGHT;
 }
