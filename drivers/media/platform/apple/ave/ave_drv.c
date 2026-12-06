@@ -20,10 +20,10 @@
 
 #include "ave.h"
 
-/* an encoder without a video device yet (the A8/A9): boot its firmware at probe */
+/* bring-up: boot the firmware once at probe (the A8/A9: and encode a test sequence) */
 static bool boot_check;
 module_param(boot_check, bool, 0444);
-MODULE_PARM_DESC(boot_check, "boot the firmware once at probe where encoding is not supported yet");
+MODULE_PARM_DESC(boot_check, "boot the firmware once at probe (bring-up)");
 
 static int ave_probe(struct platform_device *pdev)
 {
@@ -41,15 +41,13 @@ static int ave_probe(struct platform_device *pdev)
 	ret = ave_hw_init(ave, pdev);
 	if (ret)
 		return ret;
-	if (!((const struct ave_variant *)device_get_match_data(dev))->encode) {
-		/* no video device yet: at most a check that the firmware boots */
-		if (boot_check) {
-			ret = ave_hw_boot_check(ave);
-			if (ret)
-				dev_err(dev, "firmware did not boot: %d\n", ret);
-		}
-		return 0;
+	if (boot_check) {
+		ret = ave_hw_boot_check(ave);
+		if (ret)
+			dev_err(dev, "firmware did not boot: %d\n", ret);
 	}
+	if (!((const struct ave_variant *)device_get_match_data(dev))->encode)
+		return 0;
 	ret = ave_v4l2_register(ave);
 	if (ret) {
 		ave_hw_remove(ave);

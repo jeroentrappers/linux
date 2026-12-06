@@ -106,6 +106,22 @@ enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
 #define H8_PLANE_POWERDOWN	7
 #define H8_HDR_SIZE		0x14
 #define H8_CONFIG_SIZE		0x24
+#define H8_CMD_START		0xe01
+#define H8_CMD_INIT		0xe03
+#define H8_CMD_ENCODE		0xe04
+#define H8_INIT_SIZE		0x109c
+#define H8_ENCODE_SIZE		0xeb8
+#define H8_VP			0x14	/* INIT: VideoParams */
+#define H8_RC			0x354	/* rate control */
+#define H8_SPS			0x968
+#define H8_PPS			0xf14
+#define H8_SH			0x14	/* ENCODE: slice header */
+#define H8_PM			0x698	/* the picture's buffers */
+#define H8_CDH_SIZE		0x1000
+#define H8_CDH_CLEAR		0x8ec
+#define H8_CDH_SLICE(n)		(0xb8 + 8 * (n))	/* {u32 bytes, u8 to drop} */
+#define H8_TABLES_SIZE		0x2d80	/* the mode decision's offset / scale tables */
+#define H8_CAVLC_SIZE		0x180000
 #define PLANE_CONFIG		10
 #define PLANE_START		11
 #define PLANE_STOP		13
@@ -579,6 +595,7 @@ struct ave_session {
 	struct ave_mem lowres_result[N_LOWRES_RESULT], entropy[N_ENTROPY];
 	struct ave_mem nbr_info, nbr_pixels, nbr_data;
 	struct ave_mem coded[N_SLOTS], coded_hdr[N_SLOTS], slice_hdr[N_SLOTS], param_sets;
+	struct ave_mem tables;		/* AppleAVEH8: the offset / scale tables (window) */
 	u8 headers[0x300];		/* SPS and PPS (HEVC: VPS, SPS, PPS), Annex B */
 	unsigned int headers_len;
 	u32 log2_max_frame_num;
@@ -672,7 +689,9 @@ struct ave_hw {
  */
 unsigned int ave_hw_max_inflight(const struct ave_ctx *ctx)
 {
-	if (ctx->params.bframes || READ_ONCE(ctx->ave->hw->n_sessions) > 1)
+	/* AppleAVEH8: one picture at a time, so far */
+	if (!ctx->ave->hw->var->codec_word ||
+	    ctx->params.bframes || READ_ONCE(ctx->ave->hw->n_sessions) > 1)
 		return 1;
 	return AVE_MAX_INFLIGHT;
 }
@@ -874,6 +893,8 @@ struct ave_answer {
 	u32 client, plane, status;
 };
 
+static u16 h8_answer(u16 id);
+
 /* answers on IO_T2H; returns how many it put in @a */
 static unsigned int service_answers(struct ave_hw *hw, struct ave_answer *a, unsigned int max)
 {
@@ -932,16 +953,13 @@ static void ave_service(struct ave_hw *hw)
 		mutex_unlock(&hw->ipc_lock);
 
 		for (i = 0; i < n; i++) {
-			if (!hw->var->encode) {
-				/* the A8/A9: only the command waited for, so far */
-				if (a[i].id == READ_ONCE(hw->wait_id)) {
-					WRITE_ONCE(hw->wait_status, a[i].status);
-					WRITE_ONCE(hw->wait_id, 0);
-					complete(&hw->done);
-				} else {
-					dev_warn(hw->dev, "unexpected answer %#x (status %#x)\n",
-						 a[i].id, a[i].status);
-				}
+			if (!hw->var->codec_word)
+				a[i].id = h8_answer(a[i].id);
+			if (a[i].id == READ_ONCE(hw->wait_id)) {
+				/* (AVE2 waits for no ENCODE_DONE; the A9's test does) */
+				WRITE_ONCE(hw->wait_status, a[i].status);
+				WRITE_ONCE(hw->wait_id, 0);
+				complete(&hw->done);
 			} else if (a[i].id == ANS_ENCODE) {
 				spin_lock(&hw->ans_lock);
 				if (hw->ans_count < ARRAY_SIZE(hw->ans)) {
@@ -962,10 +980,6 @@ static void ave_service(struct ave_hw *hw)
 				continue;
 			} else if (a[i].id == ANS_TIMEOUT) {
 				dev_err(hw->dev, "firmware: frame-done timeout\n");
-			} else if (a[i].id == READ_ONCE(hw->wait_id)) {
-				WRITE_ONCE(hw->wait_status, a[i].status);
-				WRITE_ONCE(hw->wait_id, 0);
-				complete(&hw->done);
 			} else {
 				dev_warn(hw->dev, "unexpected answer %#x (status %#x)\n",
 					 a[i].id, a[i].status);
@@ -1053,6 +1067,21 @@ static void ave_cmd_header(u8 *cmd, u16 id, u32 client, u32 codec, u32 plane, u3
 	put_unaligned_le32(key, cmd + 0x14);
 }
 
+/* AppleAVEH8's answers, as AVE2's ids (0xffff: none of them) */
+static u16 h8_answer(u16 id)
+{
+	switch (id) {
+	case 0xe09: return ANS_ENCODE;
+	case 0xe0a: return ANS_CONFIG;
+	case 0xe0b: return ANS_START;
+	case 0xe0c: return ANS_INIT;
+	case 0xe0d: return ANS_FLUSH;
+	case 0xe0e: return ANS_STOP;
+	case 0xe0f: return ANS_COMPLETE;
+	}
+	return 0xffff;
+}
+
 /* AppleAVEH8's header: no codec word, so plane and key sit 4 bytes lower */
 static void h8_cmd_header(u8 *cmd, u16 id, u32 client, u32 plane, u32 key)
 {
@@ -1116,6 +1145,7 @@ const struct ave_variant ave_s8000 = {
 	.win_cpu_max = 0x30000000,
 	.pd_on = { 0, 1, 2, 3 },
 	.n_pds = 4,
+	.encode = true,
 };
 
 static void ave_power_off(struct ave_hw *hw);
@@ -1936,6 +1966,22 @@ static void ave_buffer_sizes(bool hevc, bool ten, u32 w, u32 h, struct ave_sizes
 	z->slice_hdr = HEVC_SLICE_HDR_SIZE;	/* 0x400 per slice, 256 slices */
 }
 
+/* AppleAVEH8's buffers, iOS's sizes (no low-res pictures, fixed CAVLC buffers) */
+static void h8_buffer_sizes(u32 w, u32 h, struct ave_sizes *z)
+{
+	u32 aw = ALIGN(w, 16), ah = ALIGN(h, 16);
+
+	memset(z, 0, sizeof(*z));
+	z->recon_luma = aw * ah;
+	z->recon = z->recon_luma * 3 / 2;
+	z->colocated = (aw * ah / 2) & ~0x7fU;
+	z->entropy = H8_CAVLC_SIZE;
+	z->nbr_info = max(0x4000U, (aw * 16) & ~0xffU);
+	z->nbr_pixels = max(0x4000U, (aw * 64) & ~0x3ffU);
+	z->nbr_data = max(0x4000U, (aw >> 4) * 0x38);
+	z->coded = ALIGN(max(aw * ah * 3 / 2, 0x70800U), SZ_4K);	/* exactly, as iOS */
+}
+
 /*
  * A stream's buffers come in two kinds. The coded-data headers, slice
  * headers and parameter sets are read and written by the firmware's CPU,
@@ -1953,12 +1999,11 @@ static size_t session_cpu_size(void)
 	       PAGE_ALIGN(PARAM_SETS_SIZE);
 }
 
-static size_t session_hw_size(bool hevc, bool ten, u32 w, u32 h, u32 n_recon)
+static size_t session_hw_size(const struct ave_sizes *zp, bool hevc, u32 n_recon)
 {
-	struct ave_sizes z;
+	struct ave_sizes z = *zp;
 	size_t total = 0;
 
-	ave_buffer_sizes(hevc, ten, w, h, &z);
 	total += n_recon * (PAGE_ALIGN(z.recon) + PAGE_ALIGN(z.colocated) + PAGE_ALIGN(z.lowres));
 	total += N_LOWRES_RESULT * PAGE_ALIGN(z.result);
 	total += (hevc ? N_ENTROPY_HEVC : N_ENTROPY) * PAGE_ALIGN(z.entropy);
@@ -1994,7 +2039,7 @@ static int session_hw_buffers(struct ave_hw *hw, struct ave_session *s)
 	const struct ave_sizes *z = &s->sz;
 	int i;
 
-	s->hwbuf_size = session_hw_size(s->hevc, s->ten, s->width, s->height, s->n_recon);
+	s->hwbuf_size = session_hw_size(z, s->hevc, s->n_recon);
 	s->hwbuf = dma_alloc_coherent(hw->dev, s->hwbuf_size, &s->hwbuf_iova, GFP_KERNEL);
 	if (!s->hwbuf)
 		return -ENOMEM;
@@ -2023,10 +2068,28 @@ static void session_hw_free(struct ave_hw *hw, struct ave_session *s)
 	s->hwbuf = NULL;
 }
 
+static const u8 avc_lambda[52];
+
 /* the window's part, after every firmware boot */
 static int session_cpu_buffers(struct ave_hw *hw, struct ave_session *s)
 {
 	int i, ret = 0;
+
+	if (!hw->var->codec_word) {
+		/* AppleAVEH8: no slice-header buffers (the firmware writes whole NAL units) */
+		for (i = 0; i < N_SLOTS && !ret; i++)
+			ret = session_mem(hw, &s->coded_hdr[i], H8_CDH_SIZE);
+		ret = ret ?: session_mem(hw, &s->tables, H8_TABLES_SIZE);
+		if (!ret) {
+			/* as iOS's library builds them (usage 0) */
+			for (i = 0; i < H8_TABLES_SIZE / 4; i++)
+				put_unaligned_le32(0x01000001, s->tables.va + 4 * i);
+			for (i = 0; i < 52; i++)
+				put_unaligned_le32(0x01000001 | avc_lambda[i] << 4,
+						   s->tables.va + 0x64 * i);
+		}
+		return ret ?: session_mem(hw, &s->param_sets, PARAM_SETS_SIZE);
+	}
 
 	for (i = 0; i < N_SLOTS && !ret; i++) {
 		ret = session_mem(hw, &s->coded_hdr[i], CDH_SIZE);
@@ -2201,6 +2264,105 @@ static int avc_init(struct ave_hw *hw, struct ave_session *s, const struct ave_p
 	}
 	ave_video_params(s, p, cmd);
 	ret = ave_cmd_sync(hw, cmd, AVC_INIT_SIZE, ANS_INIT, 2000);
+	kfree(cmd);
+	return ret;
+}
+
+/*
+ * AppleAVEH8's INIT: VideoParams, rate control (the QP of each picture is in
+ * its slice header, as for AVE2), SPS and PPS. Field values: iOS's encoder
+ * library's defaults for one reference and no B pictures.
+ */
+static int h8_init(struct ave_hw *hw, struct ave_session *s, const struct ave_params *p)
+{
+	static const u16 round[3][8] = {
+		{ 682, 682, 682, 682, 682, 682, 682, 682 },
+		{ 342, 342, 682, 682, 342, 342, 682, 682 },
+		{ 682, 682, 342, 342, 682, 682, 342, 342 },
+	};
+	u32 fps = DIV_ROUND_CLOSEST(p->fps_num, p->fps_den), aw = s->wmb * 16, ah = s->hmb * 16;
+	bool big = aw * ah > 414720;	/* above level 3.0 */
+	u8 *cmd = kzalloc(H8_INIT_SIZE, GFP_KERNEL), *vp, *rc;
+	u32 t = s->tables.rel;
+	int i, k, ret;
+
+	if (!cmd)
+		return -ENOMEM;
+	h8_cmd_header(cmd, H8_CMD_INIT, s->client, 0, 0);
+	ret = avc_headers(s, p, cmd + H8_SPS, cmd + H8_PPS, 0x100);
+	if (ret)
+		goto out;
+	put_unaligned_le32(0x5ac, cmd + H8_SPS);
+	put_unaligned_le32(0x184, cmd + H8_PPS);
+	vp = cmd + H8_VP;
+	put_unaligned_le32(aw, vp + 0x00);
+	put_unaligned_le32(ah, vp + 0x04);
+	put_unaligned_le32(0xf, vp + 0x08);
+	put_unaligned_le32(big ? 2047 : 1023, vp + 0x10);
+	put_unaligned_le32(big ? 16 : 64, vp + 0x14);
+	put_unaligned_le32(big || s->cabac ? 0 : 576, vp + 0x18);
+	for (i = 0; i < s->n_recon; i++) {
+		put_unaligned_le32(s->recon[i].iova, vp + 0x24 + 8 * i);
+		put_unaligned_le32(s->sz.recon, vp + 0xac + 8 * i);
+		put_unaligned_le32(s->colocated[i].iova, vp + 0x184 + 4 * i);
+		put_unaligned_le32(s->sz.colocated, vp + 0x1c8 + 4 * i);
+	}
+	for (i = 0; i < N_SLOTS; i++) {
+		put_unaligned_le32(s->coded[i].iova, vp + 0x134 + 4 * i);
+		put_unaligned_le32(s->coded[i].size, vp + 0x148 + 4 * i);
+		put_unaligned_le32(s->coded_hdr[i].iova, vp + 0x15c + 4 * i);
+		put_unaligned_le32(H8_CDH_SIZE, vp + 0x170 + 4 * i);
+	}
+	put_unaligned_le32(s->nbr_info.iova, vp + 0x214);
+	put_unaligned_le32(s->nbr_info.size, vp + 0x218);
+	put_unaligned_le32(s->nbr_pixels.iova, vp + 0x21c);
+	put_unaligned_le32(s->nbr_pixels.size, vp + 0x220);
+	put_unaligned_le32(s->nbr_data.iova, vp + 0x224);
+	put_unaligned_le32(s->nbr_data.size, vp + 0x228);
+	for (i = 0; i < N_ENTROPY; i++) {	/* [4][2], as in the frame buffer list */
+		put_unaligned_le32(s->entropy[i].iova, vp + 0x22c + 4 * i);
+		put_unaligned_le32(s->entropy[i].size, vp + 0x24c + 4 * i);
+	}
+	put_unaligned_le32(s->param_sets.iova, vp + 0x26c);
+	put_unaligned_le32(PARAM_SETS_SIZE, vp + 0x270);
+	put_unaligned_le32(2, vp + 0x27c);
+	/* the tables: firmware addresses, in its window */
+	vp[0x28b] = 1;
+	put_unaligned_le32(t, vp + 0x28c);
+	vp[0x290] = 1;
+	put_unaligned_le32(t + 0x1450, vp + 0x294);
+	put_unaligned_le32(t + 0x2560, vp + 0x298);
+	put_unaligned_le32(t + 0x1e10, vp + 0x29c);
+	put_unaligned_le32(t + 0x16c0, vp + 0x2a0);
+	vp[0x2a4] = 1;
+	put_unaligned_le32(t + 0x28a0, vp + 0x2a8);
+	vp[0x2ac] = 1;
+	put_unaligned_le32(t + 0x2a40, vp + 0x2b0);
+	put_unaligned_le32(s->transform_8x8 ? 2 : 0, vp + 0x2b4);
+	put_unaligned_le32(3, vp + 0x2b8);
+	put_unaligned_le32(6, vp + 0x2c0);
+	for (k = 0; k < 3; k++)
+		for (i = 0; i < 8; i++)
+			put_unaligned_le16(round[k][i], vp + 0x2c4 + 0x10 * k + 2 * i);
+	for (i = 0; i < 4; i++)
+		put_unaligned_le16(682, vp + 0x2f4 + 2 * i);
+	put_unaligned_le16(342, vp + 0x2fc);
+	put_unaligned_le16(342, vp + 0x2fe);
+
+	rc = cmd + H8_RC;
+	put_unaligned_le32(p->bitrate, rc + 0x00);
+	put_unaligned_le32(p->gop, rc + 0x04);
+	put_unaligned_le32(fps, rc + 0x14);
+	put_unaligned_le32(fps, rc + 0x18);
+	put_unaligned_le32(1, rc + 0x2c);	/* real time */
+	for (i = 0; i < 5; i++)
+		put_unaligned_le32(1024, rc + 0x34 + 4 * i);
+	put_unaligned_le32(p->qp_i, rc + 0x50);
+	put_unaligned_le32(p->qp_p, rc + 0x54);
+	put_unaligned_le32(p->qp_b, rc + 0x58);
+	avc_qp_tables(rc + 0x5c);
+	ret = ave_cmd_sync(hw, cmd, H8_INIT_SIZE, ANS_INIT, 2000);
+out:
 	kfree(cmd);
 	return ret;
 }
@@ -2950,6 +3112,8 @@ static void session_cpu_free(struct ave_hw *hw, struct ave_session *s)
 	}
 	if (s->param_sets.va)
 		ave_free(hw, &hw->area, s->param_sets.rel, s->param_sets.size);
+	if (s->tables.va)
+		ave_free(hw, &hw->area, s->tables.rel, s->tables.size);
 }
 
 /* pictures of other streams at the firmware */
@@ -2989,7 +3153,25 @@ static int ave_session_setup(struct ave_hw *hw, struct ave_session *s)
 	s->client = hw->next_client++;
 	dev_dbg(hw->dev, "stream: %s, client %u\n", hw->configured ? "START" : "CONFIG",
 		s->client);
-	if (!hw->configured) {
+	if (!hw->var->codec_word) {
+		u8 cmd[H8_CONFIG_SIZE] = {};
+
+		if (!hw->configured) {
+			/* iOS's: useMCPUs, transcode overlap, the PMGR page, cadence */
+			h8_cmd_header(cmd, H8_CMD_CONFIG, s->client, 0, 0);
+			cmd[0x15] = 1;
+			cmd[0x16] = 1;
+			put_unaligned_le32(lower_32_bits(hw->pmgr_iova), cmd + 0x18);
+			put_unaligned_le32(0x418937, cmd + 0x1c);
+			ret = ave_cmd_sync(hw, cmd, H8_CONFIG_SIZE, ANS_CONFIG, 2000);
+		} else {
+			h8_cmd_header(cmd, H8_CMD_START, s->client, 0, 0);
+			ret = ave_cmd_sync(hw, cmd, H8_HDR_SIZE, ANS_START, 2000);
+		}
+		if (ret)
+			goto err;
+		hw->configured = true;
+	} else if (!hw->configured) {
 		u8 cmd[CONFIG_SIZE] = {};
 
 		ave_cmd_header(cmd, CMD_CONFIG, s->client, ave_codec(s), PLANE_CONFIG, 0);
@@ -3018,7 +3200,8 @@ static int ave_session_setup(struct ave_hw *hw, struct ave_session *s)
 		if (ret)
 			goto err;
 	}
-	ret = s->hevc ? hevc_init(hw, s, p) : avc_init(hw, s, p);
+	ret = !hw->var->codec_word ? h8_init(hw, s, p) :
+	      s->hevc ? hevc_init(hw, s, p) : avc_init(hw, s, p);
 	if (ret)
 		goto err;
 	s->have_ref = false;
@@ -3046,6 +3229,9 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 
 	if (p->codec != V4L2_PIX_FMT_H264 && p->codec != V4L2_PIX_FMT_HEVC)
 		return -EOPNOTSUPP;
+	/* AppleAVEH8 codes H.264 only */
+	if (!hw->var->codec_word && p->codec != V4L2_PIX_FMT_H264)
+		return -EOPNOTSUPP;
 	if (p->codec == V4L2_PIX_FMT_H264 && (p->width < AVE_MIN_W || p->height < AVE_MIN_H))
 		return -EINVAL;
 	s = kzalloc_obj(*s);
@@ -3065,11 +3251,15 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 	if (p->aq)
 		s->tools |= HEVC_CU_QP_DELTA;	/* with QPMod, as iOS; alone it hangs */
 	ave_slice_map(s, p);
-	s->bframes = min_t(u32, p->bframes, AVE_MAX_B);
+	/* AppleAVEH8: no B pictures yet */
+	s->bframes = hw->var->codec_word ? min_t(u32, p->bframes, AVE_MAX_B) : 0;
 	s->n_recon = s->bframes ? 3 : 2;
 	s->ref_new = 0;			/* the first anchor writes set 1 */
 	s->ref_old = -1;
-	ave_buffer_sizes(s->hevc, s->ten, s->width, s->height, &s->sz);
+	if (hw->var->codec_word)
+		ave_buffer_sizes(s->hevc, s->ten, s->width, s->height, &s->sz);
+	else
+		h8_buffer_sizes(s->width, s->height, &s->sz);
 
 	mutex_lock(&hw->lock);
 	if (hw->n_sessions >= MAX_STREAMS) {
@@ -3137,8 +3327,13 @@ void ave_hw_session_stop(struct ave_ctx *ctx)
 	if (hw->booted && s->gen == hw->gen) {
 		u8 cmd[HDR_SIZE] = {};
 
-		ave_cmd_header(cmd, CMD_STOP, s->client, ave_codec(s), PLANE_STOP, 0x7fffffff);
-		if (ave_cmd_sync(hw, cmd, sizeof(cmd), ANS_STOP, 1000))
+		if (hw->var->codec_word)
+			ave_cmd_header(cmd, CMD_STOP, s->client, ave_codec(s), PLANE_STOP,
+				       0x7fffffff);
+		else
+			h8_cmd_header(cmd, H8_CMD_STOP, s->client, H8_PLANE_STOP, 0x7fffffff);
+		if (ave_cmd_sync(hw, cmd, hw->var->codec_word ? HDR_SIZE : H8_HDR_SIZE, ANS_STOP,
+				 1000))
 			ave_reset(hw);	/* the other streams set up again */
 	}
 	session_cpu_free(hw, s);
@@ -3269,12 +3464,14 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 	struct ave_pic *pic;
 	u8 *va = NULL;
 	bool headers, idr;
+	unsigned int i;
 	int ret, qp;
 	u8 *cmd;
 
 	if (!s)
 		return -EINVAL;
-	len = s->hevc ? HEVC_ENCODE_SIZE : AVC_ENCODE_SIZE;
+	len = !hw->var->codec_word ? H8_ENCODE_SIZE + 4 :
+	      s->hevc ? HEVC_ENCODE_SIZE : AVC_ENCODE_SIZE;
 	cmd = kzalloc(len, GFP_KERNEL);
 	if (!cmd)
 		return -ENOMEM;
@@ -3343,10 +3540,57 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 	r.poc_old = s->poc_old;		/* and its reference, unless it is the IDR */
 	r.col_has_ref = s->ref_old >= 0;
 	r.res = !s->res;
-	memset(s->coded_hdr[s->slot].va, 0, CDH_CLEAR);
+	memset(s->coded_hdr[s->slot].va, 0, hw->var->codec_word ? CDH_CLEAR : H8_CDH_CLEAR);
 	qp = rc_qp(s, p, type);
 
-	if (!s->hevc) {
+	if (!hw->var->codec_word) {
+		/*
+		 * AppleAVEH8: the slice header struct as AVE2's 4 bytes lower
+		 * (cmd + 4 is the command), the picture's buffers; the slices
+		 * go to the slot's coded buffer and are copied out when done.
+		 */
+		u8 *c = cmd + 4, *pm = c + H8_PM;
+		u32 l0 = type == AVE_PIC_IDR ? !r.cur : r.l0;
+
+		h8_cmd_header(c, H8_CMD_ENCODE, s->client, s->slot, 0);
+		ret = avc_slice_header(s, cmd, type, qp, r.poc);
+		if (ret)
+			goto out;
+		put_unaligned_le32(0x680, c + H8_SH);
+		put_unaligned_le32(0, c + H8_SH + 0x574);
+		put_unaligned_le32(0x810, pm);
+		put_unaligned_le32(0xffffffff, pm + 0xa0);
+		avc_qp_tables(pm + 0xa8);
+		put_unaligned_le32(0xffff, pm + 0x748);
+		put_unaligned_le32(100, pm + 0x754);
+		/* L0a: the reference (an IDR: iOS's dummy, the other buffer) */
+		put_unaligned_le32(s->recon[l0].iova, pm + 0x76c);
+		put_unaligned_le32(s->recon[l0].iova + s->sz.recon_luma, pm + 0x770);
+		put_unaligned_le32(s->colocated[l0].iova, pm + 0x774);
+		put_unaligned_le32(s->recon[r.cur].iova, pm + 0x790);
+		put_unaligned_le32(s->recon[r.cur].iova + s->sz.recon_luma, pm + 0x794);
+		put_unaligned_le32(s->colocated[r.cur].iova, pm + 0x798);
+		put_unaligned_le32(in, pm + 0x79c);
+		put_unaligned_le32(p->stride, pm + 0x7a0);
+		put_unaligned_le32(in + p->stride * p->height, pm + 0x7a4);
+		put_unaligned_le32(p->stride, pm + 0x7a8);
+		put_unaligned_le32(s->nbr_info.iova, pm + 0x7b4);
+		put_unaligned_le32(s->nbr_pixels.iova, pm + 0x7b8);
+		put_unaligned_le32(s->nbr_data.iova, pm + 0x7bc);
+		for (i = 0; i < N_ENTROPY; i++)
+			put_unaligned_le32(s->entropy[i].iova, pm + 0x7c0 + 4 * i);
+		put_unaligned_le32(s->slot, pm + 0x7e0);
+		put_unaligned_le32(s->coded[s->slot].iova, pm + 0x7e4);
+		put_unaligned_le32(s->coded_hdr[s->slot].iova, pm + 0x7e8);
+		put_unaligned_le32(r.poc, pm + 0x7f0);
+		put_unaligned_le32(type == AVE_PIC_IDR ? 3 : 1, pm + 0x7f4);
+		if (!va)
+			va = vb2_plane_vaddr(&dst->vb2_buf, 0);
+		if (!va) {
+			ret = -EINVAL;
+			goto out;
+		}
+	} else if (!s->hevc) {
 		ave_cmd_header(cmd, CMD_AVC_ENCODE, s->client, CODEC_AVC, s->slot, 0);
 		ret = avc_slice_header(s, cmd, type, qp, r.poc);
 		if (ret)
@@ -3374,7 +3618,7 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 		put_unaligned_le32(HEVC_MD_EARLY, cmd + HPM - PM + PM_MD_EARLY);
 	}
 	hw->session = s;
-	ret = ave_post(hw, cmd, len);
+	ret = hw->var->codec_word ? ave_post(hw, cmd, len) : ave_post(hw, cmd + 4, H8_ENCODE_SIZE);
 	if (ret)
 		goto out;
 	pic->type = type;
@@ -3532,6 +3776,15 @@ static void ave_enc_done(struct ave_hw *hw, u32 client, u32 plane, u32 status, u
 	ok = status == STATUS_OK && !s->fail_next;
 	cdh = s->coded_hdr[slot].va;
 	for (n = 0; ok && n < MAX_SLICES; n++) {
+		if (!hw->var->codec_word) {
+			/* AppleAVEH8: 8-byte records */
+			size[n] = get_unaligned_le32(cdh + H8_CDH_SLICE(n));
+			if (!size[n])
+				break;
+			drop[n] = min_t(u32, size[n], cdh[H8_CDH_SLICE(n) + 4]);
+			bytes += size[n] - drop[n];
+			continue;
+		}
 		size[n] = get_unaligned_le32(cdh + CDH_SLICE(n));
 		if (!size[n])
 			break;
@@ -3544,7 +3797,25 @@ static void ave_enc_done(struct ave_hw *hw, u32 client, u32 plane, u32 status, u
 		dev_err(hw->dev, "picture without slices: %*ph\n", 32, cdh + CDH_SLICE(0));
 		ok = false;
 	}
-	if (ok) {
+	if (ok && !hw->var->codec_word) {
+		/*
+		 * AppleAVEH8: the slices (whole NAL units) are in the slot's
+		 * coded buffer, back to back, each with its padding at its end.
+		 */
+		u8 *va = vb2_plane_vaddr(&pic->dst->vb2_buf, 0);
+		u32 out_size = vb2_plane_size(&pic->dst->vb2_buf, 0), src = 0, i;
+
+		au = pic->out_off;
+		ok = va && pic->out_off + bytes <= out_size;
+		for (i = 0; ok && i < n; src += size[i], i++) {
+			if (src + size[i] > s->coded[slot].size) {
+				ok = false;
+				break;
+			}
+			memcpy(va + au, s->coded[slot].va + src, size[i] - drop[i]);
+			au += size[i] - drop[i];
+		}
+	} else if (ok) {
 		au = ave_place_slices(hw, s, slot, cdh, size, drop, n, &hbytes);
 		ok = au;
 		bytes += hbytes;
@@ -3879,7 +4150,7 @@ static void h8_idr_test(struct ave_hw *hw)
 	test_put(s->headers, s->headers_len);
 	put_unaligned_le32(0x5ac, init + H8_SPS);
 	put_unaligned_le32(0x184, init + H8_PPS);
-	ret = ave_cmd_sync(hw, init, H8_INIT_SIZE, H8_ANS_INIT, 2000);
+	ret = ave_cmd_sync(hw, init, H8_INIT_SIZE, ANS_INIT, 2000);
 	dev_info(hw->dev, "IDR test: INIT %d\n", ret);
 	if (ret)
 		goto out;
@@ -3930,7 +4201,7 @@ static void h8_idr_test(struct ave_hw *hw)
 		put_unaligned_le32(idr ? 3 : 1, pm + 0x7f4);
 		wmb();
 		t0 = ktime_get_ns();
-		ret = ave_cmd_sync(hw, enc + 4, H8_ENCODE_SIZE, H8_ANS_ENCODE, 2000);
+		ret = ave_cmd_sync(hw, enc + 4, H8_ENCODE_SIZE, ANS_ENCODE, 2000);
 		t0 = ktime_get_ns() - t0;
 		t_enc += t0;
 		t_max = max(t_max, t0);
@@ -3986,12 +4257,12 @@ int ave_hw_boot_check(struct ave_dev *ave)
 			cfg[0x16] = 1;
 			put_unaligned_le32(lower_32_bits(hw->pmgr_iova), cfg + 0x18);
 			put_unaligned_le32(0x418937, cfg + 0x1c);
-			r = ave_cmd_sync(hw, cfg, sizeof(cfg), H8_ANS_CONFIG, 2000);
+			r = ave_cmd_sync(hw, cfg, sizeof(cfg), ANS_CONFIG, 2000);
 			dev_info(hw->dev, "CONFIG: %d\n", r);
 			if (!r)
 				h8_idr_test(hw);
 			h8_cmd_header(stop, H8_CMD_STOP, 0, H8_PLANE_STOP, 0x7fffffff);
-			r = ave_cmd_sync(hw, stop, sizeof(stop), H8_ANS_STOP, 2000);
+			r = ave_cmd_sync(hw, stop, sizeof(stop), ANS_STOP, 2000);
 			dev_info(hw->dev, "STOP: %d\n", r);
 			msleep(100);
 			ave_service(hw);
