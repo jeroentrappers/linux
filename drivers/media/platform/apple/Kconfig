@@ -28,9 +28,9 @@ config VIDEO_APPLE_VXD_T7000
 	help
 	  V4L2 stateless (request API) H.264 decoder for the Imagination
 	  MSVDX video decoder of the Apple A8 (T7000, iPhone 6): frame-based
-	  decode of Annex-B access units into NV12, I and P slices,
-	  progressive, 4:2:0 8-bit, up to 1920x1088, without 8x8 transform
-	  or scaling lists for now.
+	  decode of Annex-B access units into NV12: baseline, main and high
+	  profile (I, P and B slices, 8x8 transform, scaling lists, weighted
+	  prediction), progressive, 4:2:0 8-bit, up to 1920x1088.
 
 	  The decoder's MTX firmware (apple/vxd-t7000.bin) and VLC table
 	  (apple/vxd-t7000-vlc.bin) are extracted by the user from their own

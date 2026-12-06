@@ -141,6 +141,16 @@ struct vxd_vbuf {
 	u32 map_va;		/* page-aligned mapping */
 	size_t map_size;
 	struct vxd_buf coloc;
+	/*
+	 * CAPTURE: what the colocated chunk of a later B picture needs about the picture decoded here: its structure
+	 * and POCs, and which reference picture (by CAPTURE timestamp) each hardware DPB slot held, since the motion
+	 * stored in @coloc names references by those slots.
+	 */
+	bool decoded;
+	bool field_pic, mbaff;	/* always false for now (progressive only) */
+	s32 top_poc, bottom_poc;
+	u16 slot_valid;
+	u64 slot_ts[V4L2_H264_NUM_DPB_ENTRIES];
 };
 
 static inline struct vxd_vbuf *to_vxd_vbuf(struct vb2_v4l2_buffer *vbuf)
@@ -163,6 +173,7 @@ struct vxd_ctx {
 	u32 frames;
 	struct apple_vxd_h264_slice slices[VXD_MAX_SLICES];
 	u8 list0[VXD_MAX_SLICES][V4L2_H264_REF_LIST_LEN];	/* hardware DPB slot per RefPicList0 entry */
+	u8 list1[VXD_MAX_SLICES][V4L2_H264_REF_LIST_LEN];	/* ... and RefPicList1 entry (B slices) */
 	struct vxd_render render[VXD_MAX_SLICES];
 };
 
