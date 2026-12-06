@@ -413,3 +413,11 @@
 		};
 	};
 };
+
+&dart_ave {
+	status = "okay";
+};
+
+&ave {
+	status = "okay";
+};

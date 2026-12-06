@@ -264,6 +264,39 @@
 			status = "disabled";
 		};
 
+		dart_ave: iommu@207c30000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07c30000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 164 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_venc>;
+			status = "disabled";
+		};
+
+		/*
+		 * The video encoder (AppleAVEH8): Apple's firmware on a 32-bit
+		 * ARM CPU of its own, as the A10's AVE2. "cpu" is the CPU's
+		 * control block with the AP's side of the mailbox at +0x40000,
+		 * "smmu" the unit in front of dart-ave, "pmgr" the PMGR page
+		 * with the pipe's and motion estimators' power states.
+		 */
+		ave: video-encoder@207c80000 {
+			compatible = "apple,s8000-ave";
+			reg = <0x2 0x07c80000 0x0 0x80000>,
+			      <0x2 0x07c20000 0x0 0x4000>,
+			      <0x2 0x0e088000 0x0 0x4000>;
+			reg-names = "cpu", "smmu", "pmgr";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 166 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_venc>, <&ps_venc_pipe>, <&ps_venc_me0>,
+					<&ps_venc_me1>;
+			power-domain-names = "sys", "pipe", "me0", "me1";
+			iommus = <&dart_ave 0>;
+			firmware-name = "apple/ave-s8000.bin";
+			status = "disabled";
+		};
+
 		i2s_switch: syscon@20a003000 {
 			compatible = "apple,s8000-i2s-switch", "syscon";
 			reg = <0x2 0x0a003000 0x0 0x1000>;
