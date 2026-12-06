@@ -271,6 +271,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 164 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_venc>;
+			apple,runtime-pm;
 			status = "disabled";
 		};
 
