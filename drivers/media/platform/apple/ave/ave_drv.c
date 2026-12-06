@@ -14,10 +14,16 @@
 
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 
 #include "ave.h"
+
+/* an encoder without a video device yet (the A8/A9): boot its firmware at probe */
+static bool boot_check;
+module_param(boot_check, bool, 0444);
+MODULE_PARM_DESC(boot_check, "boot the firmware once at probe where encoding is not supported yet");
 
 static int ave_probe(struct platform_device *pdev)
 {
@@ -35,6 +41,15 @@ static int ave_probe(struct platform_device *pdev)
 	ret = ave_hw_init(ave, pdev);
 	if (ret)
 		return ret;
+	if (!((const struct ave_variant *)device_get_match_data(dev))->encode) {
+		/* no video device yet: at most a check that the firmware boots */
+		if (boot_check) {
+			ret = ave_hw_boot_check(ave);
+			if (ret)
+				dev_err(dev, "firmware did not boot: %d\n", ret);
+		}
+		return 0;
+	}
 	ret = ave_v4l2_register(ave);
 	if (ret) {
 		ave_hw_remove(ave);
@@ -47,7 +62,8 @@ static void ave_remove(struct platform_device *pdev)
 {
 	struct ave_dev *ave = platform_get_drvdata(pdev);
 
-	ave_v4l2_unregister(ave);
+	if (ave->hw && ((const struct ave_variant *)device_get_match_data(&pdev->dev))->encode)
+		ave_v4l2_unregister(ave);
 	ave_hw_remove(ave);
 }
 
@@ -56,8 +72,10 @@ static int ave_suspend(struct device *dev)
 	struct ave_dev *ave = dev_get_drvdata(dev);
 
 	/* no new picture, the one running done, then the encoder off */
-	v4l2_m2m_suspend(ave->m2m);
-	cancel_delayed_work_sync(&ave->watchdog);
+	if (ave->m2m) {
+		v4l2_m2m_suspend(ave->m2m);
+		cancel_delayed_work_sync(&ave->watchdog);
+	}
 	ave_hw_suspend(ave);
 	return 0;
 }
@@ -66,14 +84,16 @@ static int ave_resume(struct device *dev)
 {
 	struct ave_dev *ave = dev_get_drvdata(dev);
 
-	v4l2_m2m_resume(ave->m2m);
+	if (ave->m2m)
+		v4l2_m2m_resume(ave->m2m);
 	return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(ave_pm_ops, ave_suspend, ave_resume);
 
 static const struct of_device_id ave_of_match[] = {
-	{ .compatible = "apple,t8010-ave" },
+	{ .compatible = "apple,t8010-ave", .data = &ave_t8010 },
+	{ .compatible = "apple,s8000-ave", .data = &ave_s8000 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, ave_of_match);

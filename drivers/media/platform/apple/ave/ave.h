@@ -38,6 +38,23 @@ enum ave_pic_type {
 
 struct ave_hw;
 
+/*
+ * What differs between the encoders this driver knows: the A10's AVE2
+ * (t8010) and the A8/A9's AVE (AppleAVEH8: s8000), which boots and talks the
+ * same way with its mailbox registers 4 bytes up, reaches less of DRAM, and
+ * has one pipe domain rather than two. Its INIT and ENCODE commands have
+ * layouts of their own, not written yet: no encoding there so far.
+ */
+struct ave_variant {
+	u32 mbox_shift;		/* the mailbox registers' offset from AVE2's */
+	u32 win_cpu_max;	/* the DMA window the CPU reaches */
+	u8 pd_on[5];		/* power domain indices, in power-on order */
+	u8 n_pds;
+	bool encode;		/* INIT / ENCODE known: register the video device */
+};
+
+extern const struct ave_variant ave_t8010, ave_s8000;
+
 struct ave_dev {
 	struct device *dev;
 	struct v4l2_device v4l2;
@@ -131,6 +148,7 @@ static inline struct ave_ctx *ave_fh_to_ctx(struct v4l2_fh *fh)
  * serialised by the mem2mem core (one job at a time), run_lock and ave->lock.
  */
 int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev);
+int ave_hw_boot_check(struct ave_dev *ave);
 void ave_hw_remove(struct ave_dev *ave);
 void ave_hw_suspend(struct ave_dev *ave);
 int ave_hw_session_start(struct ave_ctx *ctx);

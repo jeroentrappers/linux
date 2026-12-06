@@ -36,6 +36,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -66,7 +67,6 @@
 /* the firmware's extra heap, at most (rhea: 12 MB) */
 #define HEAP_SIZE		0x1000000
 #define WIN_FIXED		(FW_SIZE + SHARED_SIZE + HEAP_SIZE)
-#define WIN_CPU_MAX		0x70800000	/* what the CPU reaches of DRAM */
 #define SLOT_SIZE		0x40
 #define MAX_CHANS		32
 #define MAX_SMALLOC		32
@@ -605,6 +605,7 @@ struct ave_session {
 struct ave_hw {
 	struct ave_dev *ave;
 	struct device *dev;
+	const struct ave_variant *var;
 	void __iomem *cpu, *mbox, *smmu;
 	phys_addr_t pmgr_phys;
 	struct dev_pm_domain_list *pds;
@@ -1062,6 +1063,22 @@ static int ave_cmd_sync(struct ave_hw *hw, const void *cmd, u32 len, u16 answer,
 #define PD_ME0		3
 #define PD_ME1		4
 
+/* sys, pipe4, pipe5, me0, me1 */
+const struct ave_variant ave_t8010 = {
+	.win_cpu_max = 0x70800000,
+	.pd_on = { PD_SYS, PD_PIPE4, PD_PIPE5, PD_ME0, PD_ME1 },
+	.n_pds = 5,
+	.encode = true,
+};
+
+/* sys, pipe, me0, me1 (AppleAVEH8: the CPU reaches 768 MiB) */
+const struct ave_variant ave_s8000 = {
+	.mbox_shift = 4,
+	.win_cpu_max = 0x30000000,
+	.pd_on = { 0, 1, 2, 3 },
+	.n_pds = 4,
+};
+
 static void ave_power_off(struct ave_hw *hw);
 
 static int ave_power_on(struct ave_hw *hw)
@@ -1071,7 +1088,7 @@ static int ave_power_on(struct ave_hw *hw)
 	 * needs PIPE5 too: the firmware reads registers there (encoder core
 	 * +0x1a1000) after the CABAC transcode, an external abort without it.
 	 */
-	static const unsigned int order[] = { PD_SYS, PD_PIPE4, PD_PIPE5, PD_ME0, PD_ME1 };
+	const u8 *order = hw->var->pd_on;
 	unsigned int i;
 	int ret;
 
@@ -1081,7 +1098,7 @@ static int ave_power_on(struct ave_hw *hw)
 	if (ret < 0)
 		return ret;
 	hw->pipes = 0;
-	for (i = 0; i < ARRAY_SIZE(order); i++) {
+	for (i = 0; i < hw->var->n_pds; i++) {
 		unsigned int d = order[i];
 
 		if (d >= hw->pds->num_pds)
@@ -1102,8 +1119,8 @@ static int ave_power_on(struct ave_hw *hw)
 
 static void ave_power_off(struct ave_hw *hw)
 {
-	/* iOS: ME1, ME0, the pipes, then VENC_SYS */
-	static const unsigned int order[] = { PD_ME1, PD_ME0, PD_PIPE4, PD_PIPE5, PD_SYS };
+	/* iOS: ME1, ME0, the pipes, then VENC_SYS: power-on order reversed */
+	const u8 *order = hw->var->pd_on;
 	unsigned int i;
 
 	if (!hw->powered)
@@ -1117,7 +1134,7 @@ static void ave_power_off(struct ave_hw *hw)
 		WRITE_ONCE(hw->mbox_ok, false);
 	}
 	WRITE_ONCE(hw->powered, false);
-	for (i = 0; i < ARRAY_SIZE(order); i++)
+	for (i = hw->var->n_pds; i-- > 0;)
 		if (hw->pipes & BIT(order[i]))
 			pm_runtime_put_sync(hw->pds->pd_devs[order[i]]);
 	hw->pipes = 0;
@@ -1131,7 +1148,8 @@ static void ave_unboot(struct ave_hw *hw)
 {
 	u32 v;
 
-	if (hw->booted && hw->powered) {
+	/* the A8/A9's commands are not written yet: only its CPU is stopped */
+	if (hw->booted && hw->powered && hw->var->encode) {
 		u8 cmd[HDR_SIZE] = {};
 
 		ave_cmd_header(cmd, CMD_POWERDOWN, CLIENT_POWERDOWN, CODEC_AVC, PLANE_POWERDOWN,
@@ -1240,7 +1258,7 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 	}
 	memcpy(hw->win, fw->data, fw->size);
 	release_firmware(fw);
-	if (upper_32_bits(hw->win_iova + hw->win_size - 1) || hw->win_size > WIN_CPU_MAX) {
+	if (upper_32_bits(hw->win_iova + hw->win_size - 1) || hw->win_size > hw->var->win_cpu_max) {
 		dev_err(hw->dev, "window at %pad beyond 32 bits\n", &hw->win_iova);
 		ret = -ERANGE;
 		goto fail;
@@ -1264,7 +1282,7 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 
 	cpu_wr(hw, 0x18, 0);
 	cpu_wr(hw, 0x20, 0);
-	cpu_wr(hw, CPU_WINDOW, WIN_CPU_MAX);
+	cpu_wr(hw, CPU_WINDOW, hw->var->win_cpu_max);
 	cpu_wr(hw, 0x30, 0);
 	cpu_wr(hw, CPU_BASE, lower_32_bits(hw->win_iova));
 	cpu_wr(hw, 0x10, 0);
@@ -3577,6 +3595,9 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 		return -ENOMEM;
 	hw->ave = ave;
 	hw->dev = dev;
+	hw->var = device_get_match_data(dev);
+	if (!hw->var)
+		return -ENODEV;
 	ave->hw = hw;
 	mutex_init(&hw->lock);
 	mutex_init(&hw->ipc_lock);
@@ -3591,7 +3612,7 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 	hw->cpu = devm_platform_ioremap_resource_byname(pdev, "cpu");
 	if (IS_ERR(hw->cpu))
 		return PTR_ERR(hw->cpu);
-	hw->mbox = hw->cpu + MBOX_OFFSET;
+	hw->mbox = hw->cpu + MBOX_OFFSET + hw->var->mbox_shift;
 	hw->smmu = devm_platform_ioremap_resource_byname(pdev, "smmu");
 	if (IS_ERR(hw->smmu))
 		return PTR_ERR(hw->smmu);
@@ -3609,8 +3630,8 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 	ret = devm_pm_domain_attach_list(dev, NULL, &hw->pds);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "power domains\n");
-	if (!hw->pds || hw->pds->num_pds < 4)
-		return dev_err_probe(dev, -EINVAL, "power domains: sys, pipe4, pipe5, me0, me1\n");
+	if (!hw->pds || hw->pds->num_pds < hw->var->n_pds)
+		return dev_err_probe(dev, -EINVAL, "%u power domains needed\n", hw->var->n_pds);
 
 	hw->irq = platform_get_irq(pdev, 0);
 	if (hw->irq < 0)
@@ -3622,6 +3643,30 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 		return ret;
 	pm_runtime_enable(dev);
 	return 0;
+}
+
+/*
+ * Boot the firmware once, let it log, and stop it again: how far an encoder
+ * whose INIT and ENCODE are not written yet (ave_variant.encode) gets.
+ */
+int ave_hw_boot_check(struct ave_dev *ave)
+{
+	struct ave_hw *hw = ave->hw;
+	int ret;
+
+	mutex_lock(&hw->lock);
+	ret = ave_boot(hw, MAX_STREAMS * session_cpu_size());
+	if (!ret) {
+		msleep(500);
+		ave_service(hw);
+		dev_info(hw->dev, "firmware up: %u channels, window %zu MiB\n", hw->n_chan,
+			 hw->win_size >> 20);
+		ave_unboot(hw);
+		ave_power_off(hw);
+		ave_release(hw);
+	}
+	mutex_unlock(&hw->lock);
+	return ret;
 }
 
 /*
