@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple A8 (T7000) VXD video decoder: bring-up driver (stage 1: firmware boot).
+ * Apple A8 (T7000) VXD video decoder: hardware core.
+ *
+ * Copyright (c) 2026 Jeroen Trappers
  *
  * The A8's decoder is an Imagination MSVDX core with an MTX microcontroller running firmware the user extracts
  * from their own iOS kernelcache (tools/video/vxd-fw-extract.py -> apple/vxd-t7000.bin). The sequences below follow
  * AppleVXD393 3.28.7 (iOS 12.5.8), which in turn follows Imagination's MSVDX code as found in Intel's Cedarview
  * driver; see re/VIDEO-A8.md for the derivation.
  *
- * Probing touches no hardware. Writing 1 to debugfs apple-vxd-t7000/boot powers the decoder up, resets it, builds
- * the decoder MMU's page tables, DMAs the firmware into the MTX, starts it, waits for its signature and sends the
- * INIT message; messages from the firmware are logged. No V4L2 interface yet.
+ * Probing touches no hardware. The firmware boots when the first V4L2 context starts streaming (or through debugfs
+ * apple-vxd-t7000/boot) and stays up, with the power domain on, while a context streams. Decode jobs run one at a
+ * time: one RENDER message (0x81) per slice segment, the last one answered by a completion message (0xc0) through
+ * the MTX interrupt; a watchdog fails a job that gets no answer within a second and restarts the firmware.
  */
 
 #include <linux/bitfield.h>
@@ -19,14 +22,14 @@
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
-#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/slab.h>
 #include <linux/vmalloc.h>
-#include <linux/wait.h>
+
+#include "apple-vxd-t7000.h"
 
 /* MTX */
 #define VXD_MTX_ENABLE			0x000
@@ -91,16 +94,21 @@
 #define VXD_MSG_INIT			0x80
 #define VXD_MSG_RENDER			0x81
 #define VXD_MSG_PADDING			0x00
+#define VXD_MSG_COMPLETED		0xc0
+#define VXD_MSG_HW_PANIC		0xc7
+#define VXD_COMPLETED_ERROR		BIT(27)	/* completion word 2 */
 
 #define VXD_FW_NAME			"apple/vxd-t7000.bin"
 #define VXD_VLC_NAME			"apple/vxd-t7000-vlc.bin"
+#define VXD_VLC_SIZE			0x440
 #define VXD_JOB_MAX			SZ_1M
 #define VXD_FW_SIZE			0xe000
 #define VXD_FW_PC			0x80900000
-#define VXD_MMU_NPT			0x100	/* 1 GB of decoder VA (AppleVXD393 for < 2 GB of RAM) */
 #define VXD_RENDEC_A_SIZE		0x100000
 #define VXD_RENDEC_B_SIZE		0x40000
 #define VXD_NALU_SIZE			0x400
+#define VXD_INTRA_SIZE			SZ_64K
+#define VXD_PRELOAD_SIZE		SZ_4K
 
 static unsigned int dmac_periph_addr = VXD_MTX_SYSC_CDMAT | 0x7f0000;
 module_param(dmac_periph_addr, uint, 0644);
@@ -108,49 +116,14 @@ MODULE_PARM_DESC(dmac_periph_addr, "DMAC peripheral address for the firmware upl
 static bool bridge = true;
 module_param(bridge, bool, 0644);
 MODULE_PARM_DESC(bridge, "write the ADT bridge-settings-5 values after power-on, as ApplePMGR does");
+static bool keep_powered;
+module_param(keep_powered, bool, 0644);
+MODULE_PARM_DESC(keep_powered, "keep the firmware running (and the decoder powered) after the last stream stops");
+static unsigned int mmu_inval;
+module_param(mmu_inval, uint, 0644);
+MODULE_PARM_DESC(mmu_inval, "after page-table changes set bit 0 of the RENDER page-directory word (psb's MMU invalidate; unverified on the A8)");
 
-struct vxd_buf {
-	void *cpu;
-	dma_addr_t dma;
-	size_t size;
-	u32 va;		/* decoder MMU address */
-};
-
-struct apple_vxd {
-	struct device *dev;
-	void __iomem *regs;
-	void __iomem *bridge;
-	u32 *bridge_cfg;
-	int bridge_n;
-	int irq;
-	struct dentry *dbg;
-	struct mutex lock;
-	bool up;
-
-	struct vxd_buf pd;	/* page directory (64 KB allocated: 64 KB aligned) */
-	struct vxd_buf pt;	/* VXD_MMU_NPT page-table pages */
-	struct vxd_buf dummy;
-	u32 next_page;		/* VA allocator (page 0 reserved) */
-
-	struct vxd_buf fw, rendec_a, rendec_b, nalu;
-	u32 to_mtx_off, to_mtx_size, to_host_off, to_host_size;
-	u32 msgs;
-
-	/* decode jobs (debugfs job / out, tools/video/h264-job.py) */
-	struct vxd_buf vlc, intra, preload;
-	struct vxd_buf job_cmd, job_slice;
-	/* pictures kept across jobs (references): output surface + colocated buffer per picture slot */
-#define VXD_PICS 16
-	struct vxd_buf pic_out[VXD_PICS], pic_coloc[VXD_PICS];
-	int last_pic;
-	u8 *job_in;
-	size_t job_len;
-	u32 fence;
-	u32 last_msg[8];
-	bool msg_done;
-	wait_queue_head_t msg_wq;
-	u32 out_size;
-};
+/* ------------------------------------------------------------------------------------------------------------ */
 
 static u32 vxd_rd(struct apple_vxd *v, u32 off)
 {
@@ -176,9 +149,18 @@ static int vxd_poll(struct apple_vxd *v, u32 off, u32 mask, u32 val, unsigned in
 	return -ETIMEDOUT;
 }
 
+/* ---- decoder MMU ---------------------------------------------------------------------------------------------- */
+
+/* PTE / PDE: ((pa >> 8) & 0xfffffff0) | valid (40-bit physical addresses) */
+static u32 vxd_mmu_entry(dma_addr_t pa)
+{
+	return (lower_32_bits(pa >> 8) & 0xfffffff0) | 1;
+}
+
 static int vxd_alloc(struct apple_vxd *v, struct vxd_buf *b, size_t size)
 {
 	b->size = size;
+	b->va = 0;
 	b->cpu = dma_alloc_coherent(v->dev, size, &b->dma, GFP_KERNEL);
 	return b->cpu ? 0 : -ENOMEM;
 }
@@ -188,12 +170,6 @@ static void vxd_free(struct apple_vxd *v, struct vxd_buf *b)
 	if (b->cpu)
 		dma_free_coherent(v->dev, b->size, b->cpu, b->dma);
 	b->cpu = NULL;
-}
-
-/* PTE / PDE: ((pa >> 8) & 0xfffffff0) | valid (40-bit physical addresses) */
-static u32 vxd_mmu_entry(dma_addr_t pa)
-{
-	return (lower_32_bits(pa >> 8) & 0xfffffff0) | 1;
 }
 
 static int vxd_mmu_init(struct apple_vxd *v)
@@ -211,31 +187,86 @@ static int vxd_mmu_init(struct apple_vxd *v)
 	pd = v->pd.cpu;
 	for (i = 0; i < 1024; i++)
 		pd[i] = vxd_mmu_entry(i < VXD_MMU_NPT ? v->pt.dma + i * SZ_4K : v->dummy.dma);
-	v->next_page = 1;
+	v->va_map = bitmap_zalloc(VXD_MMU_PAGES, GFP_KERNEL);
+	if (!v->va_map)
+		return -ENOMEM;
+	set_bit(0, v->va_map);	/* VA page 0 reserved */
+	v->va_next = 1;
+	wmb();	/* page tables in memory before the decoder walks them */
 	return 0;
 }
 
-/* map a buffer into the decoder MMU (contiguous allocations: dma_alloc_coherent) */
-static int vxd_mmu_map(struct apple_vxd *v, struct vxd_buf *b)
+/*
+ * Map @size bytes of physically contiguous memory at @dma (4 KB aligned) into the decoder MMU. VA ranges are
+ * handed out next-fit, so a freed range comes back only after the allocator went once around the 1 GB space: the
+ * A8 has no known host-side MMU invalidate, and this keeps stale translations of a freed range from mattering.
+ */
+int vxd_mmu_map(struct apple_vxd *v, dma_addr_t dma, size_t size, u32 *va)
 {
-	u32 *pt = v->pt.cpu, n = DIV_ROUND_UP(b->size, SZ_4K), i;
+	u32 *pt = v->pt.cpu, n = DIV_ROUND_UP(size, SZ_4K), i;
+	unsigned long start;
 
-	if (v->next_page + n > VXD_MMU_NPT * 1024)
+	if (!n || dma & (SZ_4K - 1))
+		return -EINVAL;
+	mutex_lock(&v->mmu_lock);
+	start = bitmap_find_next_zero_area(v->va_map, VXD_MMU_PAGES, v->va_next, n, 0);
+	if (start >= VXD_MMU_PAGES)
+		start = bitmap_find_next_zero_area(v->va_map, VXD_MMU_PAGES, 1, n, 0);
+	if (start >= VXD_MMU_PAGES) {
+		mutex_unlock(&v->mmu_lock);
+		dev_err(v->dev, "decoder MMU: no room for %u pages\n", n);
 		return -ENOSPC;
-	b->va = v->next_page << 12;
+	}
+	bitmap_set(v->va_map, start, n);
+	v->va_next = start + n;
 	for (i = 0; i < n; i++)
-		pt[v->next_page + i] = vxd_mmu_entry(b->dma + i * SZ_4K);
-	v->next_page += n;
-	wmb();
+		pt[start + i] = vxd_mmu_entry(dma + (dma_addr_t)i * SZ_4K);
+	wmb();	/* PTEs in memory before the VA is handed to a job */
+	v->mmu_dirty = true;
+	mutex_unlock(&v->mmu_lock);
+	*va = start << 12;
 	return 0;
 }
 
-static int vxd_buf_new(struct apple_vxd *v, struct vxd_buf *b, size_t size)
+void vxd_mmu_unmap(struct apple_vxd *v, u32 va, size_t size)
 {
-	int ret = vxd_alloc(v, b, size);
+	u32 *pt = v->pt.cpu, n = DIV_ROUND_UP(size, SZ_4K), first = va >> 12, i;
 
-	return ret ?: vxd_mmu_map(v, b);
+	if (!va || !n || first + n > VXD_MMU_PAGES)
+		return;
+	mutex_lock(&v->mmu_lock);
+	for (i = 0; i < n; i++)
+		pt[first + i] = 0;
+	wmb();	/* PTEs cleared before the range can be reused */
+	bitmap_clear(v->va_map, first, n);
+	v->mmu_dirty = true;
+	mutex_unlock(&v->mmu_lock);
 }
+
+/* a zeroed coherent buffer, mapped into the decoder MMU */
+int vxd_buf_new(struct apple_vxd *v, struct vxd_buf *b, size_t size)
+{
+	int ret = vxd_alloc(v, b, PAGE_ALIGN(size));
+
+	if (ret)
+		return ret;
+	memset(b->cpu, 0, b->size);
+	ret = vxd_mmu_map(v, b->dma, b->size, &b->va);
+	if (ret)
+		vxd_free(v, b);
+	return ret;
+}
+
+void vxd_buf_del(struct apple_vxd *v, struct vxd_buf *b)
+{
+	if (!b->cpu)
+		return;
+	vxd_mmu_unmap(v, b->va, b->size);
+	vxd_free(v, b);
+	b->va = 0;
+}
+
+/* ---- reset, firmware upload and start ------------------------------------------------------------------------- */
 
 /* MSVDXReset (AppleVXD393, = cdv psb_msvdx_reset) */
 static int vxd_reset(struct apple_vxd *v)
@@ -335,11 +366,11 @@ static int vxd_mtx_set_pc(struct apple_vxd *v, u32 pc)
 	return ret;
 }
 
-/* MTXMsgSend: words into the to-MTX ring, the write index, a kick */
+/* MTXMsgSend: words into the to-MTX ring, the write index, a kick. Waits up to 100 ms for room. */
 static int vxd_send(struct apple_vxd *v, const u32 *msg)
 {
 	u32 nw = ((msg[0] & 0x7f) + 3) / 4, rd, wr, i;
-	unsigned int tries = 25;
+	unsigned int tries = 200;
 
 	wr = vxd_rd(v, VXD_COMMS_TO_MTX_WR);
 	if (wr + nw > v->to_mtx_size) {
@@ -370,6 +401,49 @@ static int vxd_send(struct apple_vxd *v, const u32 *msg)
 	return 0;
 }
 
+/* ---- jobs ------------------------------------------------------------------------------------------------------ */
+
+static bool vxd_fence_in(const struct vxd_job *job, u16 fence)
+{
+	return (u16)(fence - job->fence_first) <= (u16)(job->fence_last - job->fence_first);
+}
+
+/* a message of type >= 0xc0 from the firmware (interrupt context) */
+static void vxd_job_msg(struct apple_vxd *v, const u32 *w)
+{
+	u32 type = (w[0] >> 8) & 0xff;
+	u16 fence = w[0] >> 16;
+	struct vxd_job *job;
+	unsigned long flags;
+	int err;
+
+	spin_lock_irqsave(&v->job_lock, flags);
+	job = v->job;
+	if (!job || !vxd_fence_in(job, fence) || (type == VXD_MSG_COMPLETED && fence != job->fence_last)) {
+		spin_unlock_irqrestore(&v->job_lock, flags);
+		dev_dbg(v->dev, "fw msg 0x%02x fence %u: no job waits for it\n", type, fence);
+		return;
+	}
+	v->job = NULL;
+	spin_unlock_irqrestore(&v->job_lock, flags);
+	cancel_delayed_work(&v->watchdog);
+
+	memcpy(job->reply, w, sizeof(job->reply));
+	job->us = ktime_us_delta(ktime_get(), job->t0);
+	err = 0;
+	if (type != VXD_MSG_COMPLETED) {
+		dev_err(v->dev, "fence %u: firmware message 0x%02x %08x %08x %08x %08x; restarting the firmware\n",
+			fence, type, w[0], w[1], w[2], w[3]);
+		v->need_restart = true;
+		err = -EIO;
+	} else if (w[2] & VXD_COMPLETED_ERROR) {
+		dev_warn_ratelimited(v->dev, "fence %u: decode error, last MB 0x%x, flags 0x%08x\n", fence, w[1],
+				     w[2]);
+		err = -EIO;
+	}
+	job->done(v, job, err);
+}
+
 static void vxd_drain(struct apple_vxd *v)
 {
 	u32 rd = vxd_rd(v, VXD_COMMS_TO_HOST_RD), wr = vxd_rd(v, VXD_COMMS_TO_HOST_WR);
@@ -380,16 +454,13 @@ static void vxd_drain(struct apple_vxd *v)
 
 		for (i = 1; i < nw && i < ARRAY_SIZE(w); i++)
 			w[i] = vxd_rd(v, VXD_RAM + v->to_host_off + ((rd + i) % v->to_host_size) * 4);
-		dev_info(v->dev, "fw msg 0x%02x (%u bytes): %08x %08x %08x %08x %08x\n", (w0 >> 8) & 0xff, w0 & 0x7f,
-			 w[0], w[1], w[2], w[3], w[4]);
+		dev_dbg(v->dev, "fw msg 0x%02x (%u bytes): %08x %08x %08x %08x %08x\n", (w0 >> 8) & 0xff, w0 & 0x7f,
+			w[0], w[1], w[2], w[3], w[4]);
 		v->msgs++;
-		if (((w0 >> 8) & 0xff) >= 0xc0) {	/* CMD_COMPLETED / FAILED / HW_PANIC ... */
-			memcpy(v->last_msg, w, sizeof(v->last_msg));
-			v->msg_done = true;
-			wake_up(&v->msg_wq);
-		}
 		rd = (rd + (nw ? nw : 1)) % v->to_host_size;
 		vxd_wr(v, VXD_COMMS_TO_HOST_RD, rd);
+		if (((w0 >> 8) & 0xff) >= VXD_MSG_COMPLETED)	/* CMD_COMPLETED / FAILED / HW_PANIC ... */
+			vxd_job_msg(v, w);
 		wr = vxd_rd(v, VXD_COMMS_TO_HOST_WR);
 	}
 }
@@ -399,18 +470,21 @@ static irqreturn_t vxd_irq(int irq, void *data)
 	struct apple_vxd *v = data;
 	u32 st;
 
-	if (!v->up)
+	if (!READ_ONCE(v->up))
 		return IRQ_NONE;
 	st = vxd_rd(v, VXD_INTERRUPT_STATUS);
 	if (!(st & (VXD_IRQ_MTX | VXD_IRQ_MMU_FAULT)))
 		return IRQ_NONE;
 	vxd_wr(v, VXD_INTERRUPT_CLEAR, st & (VXD_IRQ_MTX | VXD_IRQ_MMU_FAULT));
 	if (st & VXD_IRQ_MMU_FAULT)
-		dev_err(v->dev, "MMU fault at 0x%08x (status 0x%08x)\n", vxd_rd(v, VXD_MMU_STATUS) & 0xfffff000, st);
+		dev_err_ratelimited(v->dev, "MMU fault at 0x%08x (status 0x%08x)\n",
+				    vxd_rd(v, VXD_MMU_STATUS) & 0xfffff000, st);
 	if (st & VXD_IRQ_MTX)
 		vxd_drain(v);
 	return IRQ_HANDLED;
 }
+
+/* ---- power and firmware state --------------------------------------------------------------------------------- */
 
 static void vxd_bridge_setup(struct apple_vxd *v)
 {
@@ -422,7 +496,41 @@ static void vxd_bridge_setup(struct apple_vxd *v)
 		writel(v->bridge_cfg[i + 1], v->bridge + v->bridge_cfg[i]);
 }
 
-static int vxd_boot(struct apple_vxd *v)
+/* the buffers the firmware and every job need, allocated once */
+static int vxd_bufs_init(struct apple_vxd *v)
+{
+	const struct firmware *fw;
+	int ret;
+
+	if (!v->fw.cpu) {
+		ret = vxd_buf_new(v, &v->fw, VXD_FW_SIZE);
+		ret = ret ?: vxd_buf_new(v, &v->rendec_a, VXD_RENDEC_A_SIZE);
+		ret = ret ?: vxd_buf_new(v, &v->rendec_b, VXD_RENDEC_B_SIZE);
+		ret = ret ?: vxd_buf_new(v, &v->nalu, VXD_NALU_SIZE);
+		ret = ret ?: vxd_buf_new(v, &v->intra, VXD_INTRA_SIZE);
+		ret = ret ?: vxd_buf_new(v, &v->preload, VXD_PRELOAD_SIZE);
+		ret = ret ?: vxd_buf_new(v, &v->cmd, VXD_MAX_SLICES * VXD_SEG_SIZE);
+		if (ret)
+			return ret;
+	}
+	if (!v->vlc.cpu) {
+		ret = request_firmware(&fw, VXD_VLC_NAME, v->dev);
+		if (ret)
+			return ret;
+		ret = fw->size == VXD_VLC_SIZE ? vxd_buf_new(v, &v->vlc, SZ_4K) : -EINVAL;
+		if (!ret)
+			memcpy(v->vlc.cpu, fw->data, fw->size);
+		else
+			dev_err(v->dev, "%s: %zu bytes, expected %u\n", VXD_VLC_NAME, fw->size, VXD_VLC_SIZE);
+		release_firmware(fw);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* MSVDXStart + MTXStart + INIT, with the decoder powered; v->lock held */
+static int vxd_fw_start(struct apple_vxd *v)
 {
 	const struct firmware *fw;
 	u32 init[5];
@@ -436,32 +544,18 @@ static int vxd_boot(struct apple_vxd *v)
 		release_firmware(fw);
 		return -EINVAL;
 	}
-	if (!v->pd.cpu) {
-		ret = vxd_mmu_init(v);
-		ret = ret ?: vxd_buf_new(v, &v->fw, VXD_FW_SIZE);
-		ret = ret ?: vxd_buf_new(v, &v->rendec_a, VXD_RENDEC_A_SIZE);
-		ret = ret ?: vxd_buf_new(v, &v->rendec_b, VXD_RENDEC_B_SIZE);
-		ret = ret ?: vxd_buf_new(v, &v->nalu, VXD_NALU_SIZE);
-		if (ret) {
-			release_firmware(fw);
-			return ret;
-		}
-	}
 	memcpy(v->fw.cpu, fw->data, VXD_FW_SIZE);
 	release_firmware(fw);
-	wmb();
+	wmb();	/* firmware image in memory before the DMA upload */
 
-	ret = pm_runtime_resume_and_get(v->dev);
-	if (ret)
-		return ret;
 	vxd_bridge_setup(v);
-	dev_info(v->dev, "powered: CORE_ID 0x%08x CORE_REV 0x%08x MTX_DEBUG 0x%08x\n", vxd_rd(v, VXD_CORE_ID),
-		 vxd_rd(v, VXD_CORE_REV), vxd_rd(v, VXD_MTX_DEBUG));
+	dev_dbg(v->dev, "powered: CORE_ID 0x%08x CORE_REV 0x%08x MTX_DEBUG 0x%08x\n", vxd_rd(v, VXD_CORE_ID),
+		vxd_rd(v, VXD_CORE_REV), vxd_rd(v, VXD_MTX_DEBUG));
 
 	/* MSVDXStart */
 	ret = vxd_reset(v);
 	if (ret)
-		goto fail;
+		return ret;
 	vxd_wr(v, VXD_MAN_CLK_ENABLE, 1);
 	vxd_wr(v, VXD_MAN_CLK_ENABLE, 0x7f);
 	vxd_wr(v, VXD_INTERRUPT_CLEAR, VXD_IRQ_MTX);
@@ -481,24 +575,29 @@ static int vxd_boot(struct apple_vxd *v)
 	vxd_wr(v, VXD_MTX_SYSC_TIMERDIV, 0xc7);
 	ret = vxd_mtx_upload(v);
 	if (ret)
-		goto fail;
+		return ret;
 	ret = vxd_mtx_set_pc(v, VXD_FW_PC);
 	if (ret)
-		goto fail;
+		return ret;
 	vxd_wr(v, VXD_MTX_ENABLE, 1);
 	ret = vxd_poll(v, VXD_COMMS_SIGNATURE, 0xffffffff, VXD_SIGNATURE_UP, 100, 1000);
 	if (ret) {
 		dev_err(v->dev, "firmware not up: FW_STATUS 0x%08x MTX_ENABLE 0x%08x\n", vxd_rd(v, VXD_COMMS_FW_STATUS),
 			vxd_rd(v, VXD_MTX_ENABLE));
-		goto fail;
+		return ret;
 	}
 	v->to_mtx_off = vxd_rd(v, VXD_COMMS_TO_MTX_BUF) >> 16;
 	v->to_mtx_size = vxd_rd(v, VXD_COMMS_TO_MTX_BUF) & 0xffff;
 	v->to_host_off = vxd_rd(v, VXD_COMMS_TO_HOST_BUF) >> 16;
 	v->to_host_size = vxd_rd(v, VXD_COMMS_TO_HOST_BUF) & 0xffff;
-	dev_info(v->dev, "firmware up: to-MTX ring +0x%x (%u words), to-host ring +0x%x (%u words), FW_STATUS 0x%08x\n",
-		 v->to_mtx_off, v->to_mtx_size, v->to_host_off, v->to_host_size, vxd_rd(v, VXD_COMMS_FW_STATUS));
-	v->up = true;
+	if (!v->to_mtx_size || !v->to_host_size) {
+		dev_err(v->dev, "firmware rings: to-MTX 0x%08x to-host 0x%08x\n", vxd_rd(v, VXD_COMMS_TO_MTX_BUF),
+			vxd_rd(v, VXD_COMMS_TO_HOST_BUF));
+		return -EIO;
+	}
+	dev_dbg(v->dev, "firmware up: to-MTX ring +0x%x (%u words), to-host ring +0x%x (%u words), FW_STATUS 0x%08x\n",
+		v->to_mtx_off, v->to_mtx_size, v->to_host_off, v->to_host_size, vxd_rd(v, VXD_COMMS_FW_STATUS));
+	WRITE_ONCE(v->up, true);
 	vxd_wr(v, VXD_HOST_INTERRUPT_ENABLE, VXD_IRQ_MTX);
 
 	/* INIT: RendecA / RendecB / NALU-extract buffers */
@@ -509,18 +608,211 @@ static int vxd_boot(struct apple_vxd *v)
 	init[4] = v->nalu.va;
 	ret = vxd_send(v, init);
 	if (ret)
-		goto fail;
+		return ret;
 	msleep(20);
-	vxd_drain(v);
-	dev_info(v->dev, "INIT sent: to-MTX rd %u wr %u, %u firmware messages so far, FW_STATUS 0x%08x\n",
-		 vxd_rd(v, VXD_COMMS_TO_MTX_RD), vxd_rd(v, VXD_COMMS_TO_MTX_WR), v->msgs, vxd_rd(v, VXD_COMMS_FW_STATUS));
+	dev_info(v->dev, "firmware up (CORE_ID 0x%08x), INIT taken: to-MTX rd %u wr %u, FW_STATUS 0x%08x\n",
+		 vxd_rd(v, VXD_CORE_ID), vxd_rd(v, VXD_COMMS_TO_MTX_RD), vxd_rd(v, VXD_COMMS_TO_MTX_WR),
+		 vxd_rd(v, VXD_COMMS_FW_STATUS));
+	v->need_restart = false;
 	return 0;
-fail:
-	v->up = false;
+}
+
+/* stop the firmware (interrupts off, core reset); the power stays as it is; v->lock held */
+static void vxd_fw_stop(struct apple_vxd *v)
+{
+	if (!v->up)
+		return;
+	vxd_wr(v, VXD_HOST_INTERRUPT_ENABLE, 0);
+	WRITE_ONCE(v->up, false);
+	synchronize_irq(v->irq);
 	vxd_reset(v);
-	pm_runtime_put(v->dev);
+}
+
+/* power up and boot the firmware; v->lock held */
+static int vxd_power_up(struct apple_vxd *v)
+{
+	int ret;
+
+	if (v->up)
+		return 0;
+	ret = vxd_bufs_init(v);
+	if (ret)
+		return ret;
+	if (!v->pm_held) {
+		ret = pm_runtime_resume_and_get(v->dev);
+		if (ret)
+			return ret;
+		v->pm_held = true;
+	}
+	ret = vxd_fw_start(v);
+	if (ret) {
+		WRITE_ONCE(v->up, false);
+		synchronize_irq(v->irq);
+		vxd_reset(v);
+		pm_runtime_put(v->dev);
+		v->pm_held = false;
+	}
 	return ret;
 }
+
+/* stop the firmware and drop the power; v->lock held */
+static void vxd_power_down(struct apple_vxd *v)
+{
+	vxd_fw_stop(v);
+	if (v->pm_held) {
+		pm_runtime_put(v->dev);
+		v->pm_held = false;
+	}
+	dev_dbg(v->dev, "firmware stopped, decoder unpowered\n");
+}
+
+/* restart a hung or failed firmware in place (power kept); v->lock held */
+static int vxd_fw_restart(struct apple_vxd *v)
+{
+	int ret;
+
+	vxd_fw_stop(v);
+	if (!v->pm_held)
+		return -ENODEV;
+	ret = vxd_fw_start(v);
+	if (ret) {
+		WRITE_ONCE(v->up, false);
+		synchronize_irq(v->irq);
+		vxd_reset(v);
+		dev_err(v->dev, "firmware restart failed: %d\n", ret);
+	}
+	return ret;
+}
+
+/* a V4L2 context starts streaming: the firmware runs from now on */
+int vxd_get(struct apple_vxd *v)
+{
+	int ret;
+
+	mutex_lock(&v->lock);
+	if (v->dbg_busy) {
+		mutex_unlock(&v->lock);
+		return -EBUSY;
+	}
+	ret = vxd_power_up(v);
+	if (!ret)
+		v->users++;
+	mutex_unlock(&v->lock);
+	return ret;
+}
+
+void vxd_put(struct apple_vxd *v)
+{
+	mutex_lock(&v->lock);
+	if (!WARN_ON(!v->users))
+		v->users--;
+	if (!v->users && !v->dbg_hold && !keep_powered)
+		vxd_power_down(v);
+	mutex_unlock(&v->lock);
+}
+
+/* before a job: the firmware must run; one that failed is restarted first */
+int vxd_prepare_job(struct apple_vxd *v)
+{
+	int ret = 0;
+
+	mutex_lock(&v->lock);
+	if (v->need_restart || (!v->up && v->pm_held))
+		ret = vxd_fw_restart(v);
+	else if (!v->up)
+		ret = -ENODEV;
+	mutex_unlock(&v->lock);
+	return ret;
+}
+
+static void vxd_watchdog(struct work_struct *work)
+{
+	struct apple_vxd *v = container_of(to_delayed_work(work), struct apple_vxd, watchdog);
+	struct vxd_job *job;
+	unsigned long flags;
+	s64 ms;
+
+	spin_lock_irqsave(&v->job_lock, flags);
+	job = v->job;
+	if (!job) {
+		spin_unlock_irqrestore(&v->job_lock, flags);
+		return;
+	}
+	ms = ktime_ms_delta(ktime_get(), job->t0);
+	if (ms < VXD_JOB_TIMEOUT_MS) {	/* a later job than the one this work was armed for */
+		spin_unlock_irqrestore(&v->job_lock, flags);
+		schedule_delayed_work(&v->watchdog, msecs_to_jiffies(VXD_JOB_TIMEOUT_MS - ms) + 1);
+		return;
+	}
+	v->job = NULL;
+	spin_unlock_irqrestore(&v->job_lock, flags);
+
+	mutex_lock(&v->lock);
+	if (v->up)
+		dev_err(v->dev,
+			"fences %u..%u: no completion in %lld ms; to-MTX rd %u wr %u, to-host rd %u wr %u, FW_STATUS 0x%08x, IRQ 0x%08x, MMU 0x%08x; restarting the firmware\n",
+			job->fence_first, job->fence_last, ms, vxd_rd(v, VXD_COMMS_TO_MTX_RD),
+			vxd_rd(v, VXD_COMMS_TO_MTX_WR), vxd_rd(v, VXD_COMMS_TO_HOST_RD), vxd_rd(v, VXD_COMMS_TO_HOST_WR),
+			vxd_rd(v, VXD_COMMS_FW_STATUS), vxd_rd(v, VXD_INTERRUPT_STATUS), vxd_rd(v, VXD_MMU_STATUS));
+	vxd_fw_restart(v);
+	mutex_unlock(&v->lock);
+
+	job->us = ktime_us_delta(ktime_get(), job->t0);
+	job->done(v, job, -ETIMEDOUT);
+}
+
+/*
+ * Submit a job: one RENDER message per segment, each with the next fence. The job is armed (and the watchdog with
+ * it) before the first message goes out, so a completion can never be missed; from here on @job->done is called
+ * exactly once, also when a message cannot be sent (the watchdog then fails the job).
+ */
+int vxd_job_submit(struct apple_vxd *v, struct vxd_job *job, const struct vxd_render *r, unsigned int n,
+		   u32 opmode)
+{
+	unsigned long flags;
+	u32 msg[5], ptd;
+	unsigned int i;
+	int ret;
+
+	if (!n || !READ_ONCE(v->up))
+		return -ENODEV;
+	job->fence_first = v->fence + 1;
+	job->fence_last = v->fence + n;
+	job->t0 = ktime_get();
+	spin_lock_irqsave(&v->job_lock, flags);
+	if (v->job) {
+		spin_unlock_irqrestore(&v->job_lock, flags);
+		return -EBUSY;
+	}
+	v->job = job;
+	spin_unlock_irqrestore(&v->job_lock, flags);
+	mod_delayed_work(system_wq, &v->watchdog, msecs_to_jiffies(VXD_JOB_TIMEOUT_MS));
+
+	ptd = lower_32_bits(v->pd.dma >> 8);
+	mutex_lock(&v->mmu_lock);
+	if (mmu_inval && v->mmu_dirty)
+		ptd |= 1;
+	v->mmu_dirty = false;
+	mutex_unlock(&v->mmu_lock);
+	for (i = 0; i < n; i++) {
+		v->fence++;
+		msg[0] = 0x14 | VXD_MSG_RENDER << 8 | (u32)v->fence << 16;
+		msg[1] = r[i].flags | (u32)r[i].ncmd << 16;
+		msg[2] = r[i].cmd_va;
+		msg[3] = i ? ptd & ~1 : ptd;
+		msg[4] = opmode;
+		ret = vxd_send(v, msg);
+		if (ret) {
+			dev_err(v->dev, "RENDER %u/%u (fence %u): to-MTX ring full (rd %u wr %u)\n", i + 1, n, v->fence,
+				vxd_rd(v, VXD_COMMS_TO_MTX_RD), vxd_rd(v, VXD_COMMS_TO_MTX_WR));
+			v->fence += n - i - 1;	/* keep fence_last unused */
+			break;
+		}
+	}
+	return 0;
+}
+
+/* ---- debugfs ------------------------------------------------------------------------------------------------- */
 
 static ssize_t vxd_boot_write(struct file *f, const char __user *buf, size_t len, loff_t *ppos)
 {
@@ -528,7 +820,9 @@ static ssize_t vxd_boot_write(struct file *f, const char __user *buf, size_t len
 	int ret;
 
 	mutex_lock(&v->lock);
-	ret = v->up ? -EBUSY : vxd_boot(v);
+	ret = vxd_power_up(v);
+	if (!ret)
+		v->dbg_hold = true;
 	mutex_unlock(&v->lock);
 	return ret ?: len;
 }
@@ -538,7 +832,6 @@ static const struct file_operations vxd_boot_fops = {
 	.open = simple_open,
 };
 
-
 /* a decode job from tools/video/h264-job.py: header, relocations, command words, slice bytes */
 struct vxd_job_hdr {
 	char magic[4];
@@ -546,15 +839,15 @@ struct vxd_job_hdr {
 	u32 pic;	/* version 2: picture slot this job decodes into (references: relocations 8 / 9 / 10, add = slot) */
 };
 
-static void vxd_job_free(struct apple_vxd *v)
+static void vxd_dbg_free(struct apple_vxd *v)
 {
 	int i;
 
-	vxd_free(v, &v->job_cmd);
-	vxd_free(v, &v->job_slice);
+	vxd_buf_del(v, &v->job_cmd);
+	vxd_buf_del(v, &v->job_slice);
 	for (i = 0; i < VXD_PICS; i++) {
-		vxd_free(v, &v->pic_out[i]);
-		vxd_free(v, &v->pic_coloc[i]);
+		vxd_buf_del(v, &v->pic_out[i]);
+		vxd_buf_del(v, &v->pic_coloc[i]);
 	}
 }
 
@@ -565,33 +858,38 @@ static int vxd_pic_get(struct apple_vxd *v, u32 pic, u32 surface, u32 coloc)
 
 	if (v->pic_out[pic].cpu && (v->pic_out[pic].size < PAGE_ALIGN(surface) ||
 				    v->pic_coloc[pic].size < PAGE_ALIGN(coloc))) {
-		/* a larger stream: a new buffer (its old decoder VA range is not reused until a reload) */
-		vxd_free(v, &v->pic_out[pic]);
-		vxd_free(v, &v->pic_coloc[pic]);
+		vxd_buf_del(v, &v->pic_out[pic]);
+		vxd_buf_del(v, &v->pic_coloc[pic]);
 	}
 	if (!v->pic_out[pic].cpu) {
-		ret = vxd_buf_new(v, &v->pic_out[pic], PAGE_ALIGN(surface));
-		ret = ret ?: vxd_buf_new(v, &v->pic_coloc[pic], PAGE_ALIGN(coloc));
+		ret = vxd_buf_new(v, &v->pic_out[pic], surface);
+		ret = ret ?: vxd_buf_new(v, &v->pic_coloc[pic], coloc);
 		if (!ret)
 			memset(v->pic_out[pic].cpu, 0x80, v->pic_out[pic].size);
 	}
 	return ret;
 }
 
-static int vxd_job_run(struct apple_vxd *v)
+static void vxd_dbg_job_done(struct apple_vxd *v, struct vxd_job *job, int err)
+{
+	WRITE_ONCE(v->dbg_done, true);
+	wake_up(&v->dbg_wq);
+}
+
+static int vxd_dbg_job_run(struct apple_vxd *v)
 {
 	const struct vxd_job_hdr *h = (const void *)v->job_in;
+	struct vxd_job *job = &v->dbg_job;
 	const u32 *rel, *cmd;
+	struct vxd_render r;
 	const u8 *slice;
-	u32 *c, msg[5], i;
-	ktime_t t0;
+	u32 *c, i, pic;
+	size_t hsz;
 	int ret;
 
-	size_t hsz = sizeof(*h) - (h->version == 1 ? 4 : 0);
-	u32 pic;
-
-	if (v->job_len < sizeof(*h) || memcmp(h->magic, "VXDJ", 4) || h->version < 1 || h->version > 2)
+	if (v->job_len < sizeof(*h) - 4 || memcmp(h->magic, "VXDJ", 4) || h->version < 1 || h->version > 2)
 		return -EINVAL;
+	hsz = sizeof(*h) - (h->version == 1 ? 4 : 0);
 	pic = h->version >= 2 ? h->pic : 0;
 	if (pic >= VXD_PICS || h->ncmd > 0x10000 || h->nreloc > 64 || h->surface > SZ_16M || h->coloc > SZ_16M ||
 	    hsz + h->nreloc * 12 + h->ncmd * 4 + h->slice_len != v->job_len)
@@ -600,33 +898,16 @@ static int vxd_job_run(struct apple_vxd *v)
 	cmd = rel + h->nreloc * 3;
 	slice = (const u8 *)(cmd + h->ncmd);
 
-	if (!v->vlc.cpu) {
-		const struct firmware *fw;
-
-		ret = request_firmware(&fw, VXD_VLC_NAME, v->dev);
-		if (ret)
-			return ret;
-		ret = fw->size == 0x440 ? vxd_buf_new(v, &v->vlc, SZ_4K) : -EINVAL;
-		if (!ret)
-			memcpy(v->vlc.cpu, fw->data, fw->size);
-		release_firmware(fw);
-		ret = ret ?: vxd_buf_new(v, &v->intra, SZ_64K);
-		ret = ret ?: vxd_buf_new(v, &v->preload, SZ_4K);
-		if (ret)
-			return ret;
-	}
-	/* command and slice buffers per job (bring-up: decoder VA space is only reused after a reload) */
-	vxd_free(v, &v->job_cmd);
-	vxd_free(v, &v->job_slice);
-	ret = vxd_buf_new(v, &v->job_cmd, PAGE_ALIGN(h->ncmd * 4));
-	ret = ret ?: vxd_buf_new(v, &v->job_slice, PAGE_ALIGN(h->slice_len + 64));
+	vxd_buf_del(v, &v->job_cmd);
+	vxd_buf_del(v, &v->job_slice);
+	ret = vxd_buf_new(v, &v->job_cmd, h->ncmd * 4);
+	ret = ret ?: vxd_buf_new(v, &v->job_slice, h->slice_len + 64);
 	ret = ret ?: vxd_pic_get(v, pic, h->surface, h->coloc);
 	if (ret)
 		return ret;
-	memset(v->intra.cpu, 0, SZ_64K);
-	memset(v->preload.cpu, 0, SZ_4K);
+	memset(v->intra.cpu, 0, v->intra.size);
+	memset(v->preload.cpu, 0, v->preload.size);
 	memset(v->pic_coloc[pic].cpu, 0, v->pic_coloc[pic].size);
-	memset(v->job_slice.cpu, 0, v->job_slice.size);
 	memcpy(v->job_slice.cpu, slice, h->slice_len);
 	c = v->job_cmd.cpu;
 	memcpy(c, cmd, h->ncmd * 4);
@@ -636,13 +917,27 @@ static int vxd_job_run(struct apple_vxd *v)
 		if (word >= h->ncmd)
 			return -EINVAL;
 		switch (kind) {
-		case 1: va = v->job_slice.va; break;
-		case 2: va = v->vlc.va; break;
-		case 3: va = v->intra.va; break;
-		case 4: va = v->preload.va; break;
-		case 5: va = v->pic_coloc[pic].va; break;
-		case 6: va = v->pic_out[pic].va; break;
-		case 7: va = v->pic_out[pic].va + h->uv_off; break;
+		case 1:
+			va = v->job_slice.va;
+			break;
+		case 2:
+			va = v->vlc.va;
+			break;
+		case 3:
+			va = v->intra.va;
+			break;
+		case 4:
+			va = v->preload.va;
+			break;
+		case 5:
+			va = v->pic_coloc[pic].va;
+			break;
+		case 6:
+			va = v->pic_out[pic].va;
+			break;
+		case 7:
+			va = v->pic_out[pic].va + h->uv_off;
+			break;
 		case 8:	/* reference picture slot add: luma, chroma, colocated */
 		case 9:
 		case 10:
@@ -652,37 +947,30 @@ static int vxd_job_run(struct apple_vxd *v)
 			     v->pic_coloc[add].va;
 			add = 0;
 			break;
-		default: return -EINVAL;
+		default:
+			return -EINVAL;
 		}
 		c[word] = va + add;
 	}
-	wmb();
+	wmb();	/* command and slice buffers in memory before the RENDER message */
 
-	v->fence = (v->fence + 1) & 0xffff;
-	msg[0] = 0x14 | VXD_MSG_RENDER << 8 | v->fence << 16;
-	msg[1] = (h->render_flags & 0xffff) | h->ncmd << 16;
-	msg[2] = v->job_cmd.va;
-	msg[3] = lower_32_bits(v->pd.dma >> 8);
-	msg[4] = h->opmode;
-	v->msg_done = false;
-	t0 = ktime_get();
-	ret = vxd_send(v, msg);
+	ret = vxd_prepare_job(v);
 	if (ret)
 		return ret;
-	if (!wait_event_timeout(v->msg_wq, v->msg_done, msecs_to_jiffies(1000))) {
-		vxd_drain(v);	/* in case the interrupt did not come */
-		if (!v->msg_done) {
-			dev_err(v->dev, "job %u: no completion; to-MTX rd %u wr %u, FW_STATUS 0x%08x, IRQ 0x%08x, MMU 0x%08x\n",
-				v->fence, vxd_rd(v, VXD_COMMS_TO_MTX_RD), vxd_rd(v, VXD_COMMS_TO_MTX_WR),
-				vxd_rd(v, VXD_COMMS_FW_STATUS), vxd_rd(v, VXD_INTERRUPT_STATUS), vxd_rd(v, VXD_MMU_STATUS));
-			return -ETIMEDOUT;
-		}
-	}
+	r.flags = h->render_flags & 0xffff;
+	r.ncmd = h->ncmd;
+	r.cmd_va = v->job_cmd.va;
+	job->done = vxd_dbg_job_done;
+	WRITE_ONCE(v->dbg_done, false);
+	ret = vxd_job_submit(v, job, &r, 1, h->opmode);
+	if (ret)
+		return ret;
+	wait_event(v->dbg_wq, READ_ONCE(v->dbg_done));	/* the watchdog ends it within a second */
 	v->out_size = h->surface;
 	v->last_pic = pic;
-	dev_info(v->dev, "job %u (%ux%u): %lld us, reply 0x%02x %08x %08x %08x %08x\n", v->fence, h->width, h->height,
-		 ktime_us_delta(ktime_get(), t0), (v->last_msg[0] >> 8) & 0xff, v->last_msg[0], v->last_msg[1],
-		 v->last_msg[2], v->last_msg[3]);
+	dev_info(v->dev, "job %u (%ux%u): %lld us, reply 0x%02x %08x %08x %08x %08x\n", job->fence_last, h->width,
+		 h->height, job->us, (job->reply[0] >> 8) & 0xff, job->reply[0], job->reply[1], job->reply[2],
+		 job->reply[3]);
 	return 0;
 }
 
@@ -692,16 +980,16 @@ static ssize_t vxd_job_write(struct file *f, const char __user *buf, size_t len,
 
 	if (*ppos + len > VXD_JOB_MAX)
 		return -EFBIG;
-	mutex_lock(&v->lock);
+	mutex_lock(&v->dbg_lock);
 	if (!v->job_in)
 		v->job_in = vzalloc(VXD_JOB_MAX);
 	if (!v->job_in || copy_from_user(v->job_in + *ppos, buf, len)) {
-		mutex_unlock(&v->lock);
+		mutex_unlock(&v->dbg_lock);
 		return -EFAULT;
 	}
 	*ppos += len;
 	v->job_len = *ppos;
-	mutex_unlock(&v->lock);
+	mutex_unlock(&v->dbg_lock);
 	return len;
 }
 
@@ -712,11 +1000,21 @@ static int vxd_job_release(struct inode *inode, struct file *f)
 
 	if (!(f->f_mode & FMODE_WRITE))
 		return 0;
+	mutex_lock(&v->dbg_lock);
 	mutex_lock(&v->lock);
-	ret = v->up ? vxd_job_run(v) : -ENODEV;
-	if (ret)
-		dev_err(v->dev, "job: %d\n", ret);
+	ret = !v->up ? -ENODEV : v->users ? -EBUSY : 0;
+	if (!ret)
+		v->dbg_busy = true;
 	mutex_unlock(&v->lock);
+	if (!ret) {
+		ret = vxd_dbg_job_run(v);
+		mutex_lock(&v->lock);
+		v->dbg_busy = false;
+		mutex_unlock(&v->lock);
+	}
+	if (ret)
+		dev_err(v->dev, "job: %d%s\n", ret, ret == -EBUSY ? " (a V4L2 stream is running)" : "");
+	mutex_unlock(&v->dbg_lock);
 	return 0;
 }
 
@@ -731,10 +1029,10 @@ static ssize_t vxd_out_read(struct file *f, char __user *buf, size_t len, loff_t
 	struct apple_vxd *v = file_inode(f)->i_private;
 	ssize_t ret;
 
-	mutex_lock(&v->lock);
+	mutex_lock(&v->dbg_lock);
 	ret = v->pic_out[v->last_pic].cpu ?
 	      simple_read_from_buffer(buf, len, ppos, v->pic_out[v->last_pic].cpu, v->out_size) : 0;
-	mutex_unlock(&v->lock);
+	mutex_unlock(&v->dbg_lock);
 	return ret;
 }
 
@@ -751,15 +1049,20 @@ static int vxd_regs_show(struct seq_file *s, void *unused)
 				    0x2fe8, 0x2fec, 0x2ff0, 0x2ff4, 0x2ff8, 0x2ffc };
 	int i;
 
+	mutex_lock(&v->lock);
 	if (!v->up) {
 		seq_puts(s, "not up\n");
-		return 0;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(regs); i++)
+			seq_printf(s, "0x%04x: 0x%08x\n", regs[i], vxd_rd(v, regs[i]));
+		seq_printf(s, "users %u, fence %u, %u firmware messages\n", v->users, v->fence, v->msgs);
 	}
-	for (i = 0; i < ARRAY_SIZE(regs); i++)
-		seq_printf(s, "0x%04x: 0x%08x\n", regs[i], vxd_rd(v, regs[i]));
+	mutex_unlock(&v->lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(vxd_regs);
+
+/* ---- probe -------------------------------------------------------------------------------------------------- */
 
 static int apple_vxd_probe(struct platform_device *pdev)
 {
@@ -772,7 +1075,12 @@ static int apple_vxd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	v->dev = dev;
 	mutex_init(&v->lock);
-	init_waitqueue_head(&v->msg_wq);
+	mutex_init(&v->mmu_lock);
+	mutex_init(&v->dbg_lock);
+	mutex_init(&v->vdev_lock);
+	spin_lock_init(&v->job_lock);
+	init_waitqueue_head(&v->dbg_wq);
+	INIT_DELAYED_WORK(&v->watchdog, vxd_watchdog);
 	v->regs = devm_platform_ioremap_resource_byname(pdev, "vxd");
 	if (IS_ERR(v->regs))
 		return PTR_ERR(v->regs);
@@ -799,14 +1107,29 @@ static int apple_vxd_probe(struct platform_device *pdev)
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
+	/* page tables only: memory, no register access */
+	ret = vxd_mmu_init(v);
+	if (ret)
+		goto err_mmu;
 	platform_set_drvdata(pdev, v);
+	ret = vxd_v4l2_init(v);
+	if (ret)
+		goto err_mmu;
 	v->dbg = debugfs_create_dir("apple-vxd-t7000", NULL);
 	debugfs_create_file("boot", 0200, v->dbg, v, &vxd_boot_fops);
 	debugfs_create_file("regs", 0400, v->dbg, v, &vxd_regs_fops);
 	debugfs_create_file("job", 0200, v->dbg, v, &vxd_job_fops);
 	debugfs_create_file("out", 0400, v->dbg, v, &vxd_out_fops);
-	dev_info(dev, "A8 VXD decoder: bring-up driver, nothing touched until debugfs apple-vxd-t7000/boot\n");
+	dev_info(dev, "A8 VXD decoder: V4L2 stateless H.264 node %s, firmware boots on first use\n",
+		 video_device_node_name(&v->vdev));
 	return 0;
+
+err_mmu:
+	bitmap_free(v->va_map);
+	vxd_free(v, &v->dummy);
+	vxd_free(v, &v->pt);
+	vxd_free(v, &v->pd);
+	return ret;
 }
 
 static void apple_vxd_remove(struct platform_device *pdev)
@@ -814,21 +1137,22 @@ static void apple_vxd_remove(struct platform_device *pdev)
 	struct apple_vxd *v = platform_get_drvdata(pdev);
 
 	debugfs_remove_recursive(v->dbg);
-	if (v->up) {
-		v->up = false;
-		vxd_wr(v, VXD_HOST_INTERRUPT_ENABLE, 0);
-		vxd_reset(v);
-		pm_runtime_put_sync(v->dev);
-	}
-	vxd_job_free(v);
-	vxd_free(v, &v->preload);
-	vxd_free(v, &v->intra);
-	vxd_free(v, &v->vlc);
+	vxd_v4l2_cleanup(v);
+	mutex_lock(&v->lock);
+	vxd_power_down(v);
+	mutex_unlock(&v->lock);
+	cancel_delayed_work_sync(&v->watchdog);
+	vxd_dbg_free(v);
 	vfree(v->job_in);
-	vxd_free(v, &v->nalu);
-	vxd_free(v, &v->rendec_b);
-	vxd_free(v, &v->rendec_a);
-	vxd_free(v, &v->fw);
+	vxd_buf_del(v, &v->cmd);
+	vxd_buf_del(v, &v->preload);
+	vxd_buf_del(v, &v->intra);
+	vxd_buf_del(v, &v->vlc);
+	vxd_buf_del(v, &v->nalu);
+	vxd_buf_del(v, &v->rendec_b);
+	vxd_buf_del(v, &v->rendec_a);
+	vxd_buf_del(v, &v->fw);
+	bitmap_free(v->va_map);
 	vxd_free(v, &v->dummy);
 	vxd_free(v, &v->pt);
 	vxd_free(v, &v->pd);
@@ -844,13 +1168,14 @@ static struct platform_driver apple_vxd_driver = {
 	.probe = apple_vxd_probe,
 	.remove = apple_vxd_remove,
 	.driver = {
-		.name = "apple-vxd-t7000",
+		.name = VXD_DRV_NAME,
 		.of_match_table = apple_vxd_of_match,
 	},
 };
 module_platform_driver(apple_vxd_driver);
 
-MODULE_DESCRIPTION("Apple A8 (T7000) VXD video decoder bring-up driver");
+MODULE_AUTHOR("Jeroen Trappers <jeroen.trappers@gmail.com>");
+MODULE_DESCRIPTION("Apple A8 (T7000) VXD video decoder (V4L2 stateless H.264)");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(VXD_FW_NAME);
 MODULE_FIRMWARE(VXD_VLC_NAME);
