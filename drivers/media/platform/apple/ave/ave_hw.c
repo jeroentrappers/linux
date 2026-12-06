@@ -3854,59 +3854,70 @@ static void h8_idr_test(struct ave_hw *hw)
 	if (ret)
 		goto out;
 
-	/* ENCODE: the A10's slice-header writer, its struct 4 bytes lower */
-	h8_cmd_header(enc + 4, H8_CMD_ENCODE, 0, 0, 0);
-	ret = avc_slice_header(s, enc, AVE_PIC_IDR, q, 0);
-	if (ret)
-		goto out;
-	put_unaligned_le32(0x680, enc + 4 + H8_SH);
-	put_unaligned_le32(1, enc + 4 + H8_SH + 0x04);
-	put_unaligned_le32(0, enc + 4 + H8_SH + 0x574);
-	pm = enc + 4 + H8_PM;
-	put_unaligned_le32(0x810, pm);
-	put_unaligned_le32(-1, pm + 0xa0);
-	avc_qp_tables(pm + 0xa8);
-	put_unaligned_le32(0xffff, pm + 0x748);
-	put_unaligned_le32(100, pm + 0x754);
-	put_unaligned_le32(ave_iova(hw, recon[1].rel), pm + 0x76c);
-	put_unaligned_le32(ave_iova(hw, recon[1].rel) + w * h, pm + 0x770);
-	put_unaligned_le32(ave_iova(hw, col[1].rel), pm + 0x774);
-	put_unaligned_le32(ave_iova(hw, recon[0].rel), pm + 0x790);
-	put_unaligned_le32(ave_iova(hw, recon[0].rel) + w * h, pm + 0x794);
-	put_unaligned_le32(ave_iova(hw, col[0].rel), pm + 0x798);
-	put_unaligned_le32(ave_iova(hw, src.rel), pm + 0x79c);
-	put_unaligned_le32(w, pm + 0x7a0);
-	put_unaligned_le32(ave_iova(hw, src.rel) + w * h, pm + 0x7a4);
-	put_unaligned_le32(w, pm + 0x7a8);
-	for (i = 0; i < 3; i++)
-		put_unaligned_le32(ave_iova(hw, nbr[i].rel), pm + 0x7b4 + 4 * i);
-	for (i = 0; i < 8; i++)
-		put_unaligned_le32(ave_iova(hw, cavlc[i].rel), pm + 0x7c0 + 4 * i);
-	put_unaligned_le32(ave_iova(hw, coded.rel), pm + 0x7e4);
-	put_unaligned_le32(ave_iova(hw, cdh.rel), pm + 0x7e8);
-	put_unaligned_le32(3, pm + 0x7f4);
-	wmb();
-	ret = ave_cmd_sync(hw, enc + 4, H8_ENCODE_SIZE, H8_ANS_ENCODE, 2000);
-	dev_info(hw->dev, "IDR test: ENCODE %d\n", ret);
-	if (ret)
-		goto out;
-	dma_rmb();
-	for (i = 0; i < 32; i++) {
-		u32 bytes = get_unaligned_le32(cdh.va + 0xb8 + 8 * i);
+	/* ENCODE: an IDR, then P pictures; the gradient moves 3 pixels a picture */
+	for (k = 0; k < 8; k++) {
+		u32 cur = k % 2, ref = (k + 1) % 2, bytes;
+		bool idr = !k;
 
-		if (!bytes)
-			break;
-		pad = *(u8 *)(cdh.va + 0xbc + 8 * i);
-		dev_info(hw->dev, "IDR test: slice %u: %u bytes, %u to drop\n", i, bytes, pad);
-		n += bytes;
+		for (i = 0; i < w * h; i++)
+			((u8 *)src.va)[i] = (i % w) + (i / w) + 3 * k;
+		memset(cdh.va, 0, 0x8ec);
+		memset(enc, 0, H8_ENCODE_SIZE + 4);
+		h8_cmd_header(enc + 4, H8_CMD_ENCODE, 0, 0, 0);
+		/* the A10's slice-header writer, its struct 4 bytes lower */
+		s->frame_num = k;
+		ret = avc_slice_header(s, enc, idr ? AVE_PIC_IDR : AVE_PIC_P, q, 2 * k);
+		if (ret)
+			goto out;
+		put_unaligned_le32(0x680, enc + 4 + H8_SH);
+		put_unaligned_le32(1, enc + 4 + H8_SH + 0x04);
+		put_unaligned_le32(0, enc + 4 + H8_SH + 0x574);
+		pm = enc + 4 + H8_PM;
+		put_unaligned_le32(0x810, pm);
+		put_unaligned_le32(-1, pm + 0xa0);
+		avc_qp_tables(pm + 0xa8);
+		put_unaligned_le32(0xffff, pm + 0x748);
+		put_unaligned_le32(100, pm + 0x754);
+		/* L0a: the previous picture (an IDR: iOS's dummy, the other buffer) */
+		put_unaligned_le32(ave_iova(hw, recon[ref].rel), pm + 0x76c);
+		put_unaligned_le32(ave_iova(hw, recon[ref].rel) + w * h, pm + 0x770);
+		put_unaligned_le32(ave_iova(hw, col[ref].rel), pm + 0x774);
+		put_unaligned_le32(ave_iova(hw, recon[cur].rel), pm + 0x790);
+		put_unaligned_le32(ave_iova(hw, recon[cur].rel) + w * h, pm + 0x794);
+		put_unaligned_le32(ave_iova(hw, col[cur].rel), pm + 0x798);
+		put_unaligned_le32(ave_iova(hw, src.rel), pm + 0x79c);
+		put_unaligned_le32(w, pm + 0x7a0);
+		put_unaligned_le32(ave_iova(hw, src.rel) + w * h, pm + 0x7a4);
+		put_unaligned_le32(w, pm + 0x7a8);
+		for (i = 0; i < 3; i++)
+			put_unaligned_le32(ave_iova(hw, nbr[i].rel), pm + 0x7b4 + 4 * i);
+		for (i = 0; i < 8; i++)
+			put_unaligned_le32(ave_iova(hw, cavlc[i].rel), pm + 0x7c0 + 4 * i);
+		put_unaligned_le32(ave_iova(hw, coded.rel), pm + 0x7e4);
+		put_unaligned_le32(ave_iova(hw, cdh.rel), pm + 0x7e8);
+		put_unaligned_le32(k, pm + 0x7f0);
+		put_unaligned_le32(idr ? 3 : 1, pm + 0x7f4);
+		wmb();
+		ret = ave_cmd_sync(hw, enc + 4, H8_ENCODE_SIZE, H8_ANS_ENCODE, 2000);
+		if (ret) {
+			dev_info(hw->dev, "IDR test: picture %u ENCODE %d\n", k, ret);
+			goto out;
+		}
+		dma_rmb();
+		bytes = get_unaligned_le32(cdh.va + 0xb8);
+		pad = *(u8 *)(cdh.va + 0xbc);
+		dev_info(hw->dev, "IDR test: picture %u type %u: %u bytes (%u to drop), I %u P %u skip %u MBs\n",
+			 k, get_unaligned_le32(cdh.va + 0x4c), bytes, pad,
+			 get_unaligned_le32(cdh.va + 0x00), get_unaligned_le32(cdh.va + 0x04),
+			 get_unaligned_le32(cdh.va + 0x0c));
+		if (!k)
+			print_hex_dump(KERN_INFO, "avehdr ", DUMP_PREFIX_NONE, 32, 1, s->headers,
+				       s->headers_len, false);
+		print_hex_dump(KERN_INFO, "aveidr ", DUMP_PREFIX_NONE, 32, 1, coded.va,
+			       min_t(u32, bytes - pad, 0x2000), false);
+		n += bytes - pad;
 	}
-	dev_info(hw->dev, "IDR test: type %u frame %u, %u bytes; I MBs %u, SPS/PPS bits %u\n",
-		 get_unaligned_le32(cdh.va + 0x4c), get_unaligned_le32(cdh.va + 0x48), n,
-		 get_unaligned_le32(cdh.va + 0x00), get_unaligned_le32(cdh.va + 0x40));
-	print_hex_dump(KERN_INFO, "avehdr ", DUMP_PREFIX_NONE, 32, 1, s->headers,
-		       s->headers_len, false);
-	print_hex_dump(KERN_INFO, "aveidr ", DUMP_PREFIX_NONE, 32, 1, coded.va,
-		       min_t(u32, n ? n : 256, 0x2000), false);
+	dev_info(hw->dev, "IDR test: 8 pictures, %u bytes\n", n);
 out:
 	kfree(enc);
 	kfree(init);
