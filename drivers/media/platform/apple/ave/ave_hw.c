@@ -3738,7 +3738,7 @@ module_param(test_n, uint, 0644);
 
 static void h8_idr_test(struct ave_hw *hw)
 {
-	const u32 w = ALIGN(clamp(test_w, 192u, 1920u), 16), h = ALIGN(clamp(test_h, 96u, 1088u), 16);
+	const u32 w = ALIGN(clamp(test_w, 192u, 4096u), 16), h = ALIGN(clamp(test_h, 96u, 2304u), 16);
 	const u32 q = 26, frames = clamp(test_n, 1u, 300u), coded_size = ALIGN(max(w * h * 3 / 2, 0x70800u), SZ_4K);
 	const bool big = w * h > 414720;	/* above level 3.0 */
 	u64 t_enc = 0, t_max = 0;
@@ -3970,7 +3970,7 @@ int ave_hw_boot_check(struct ave_dev *ave)
 	int ret;
 
 	mutex_lock(&hw->lock);
-	ret = ave_boot(hw, SZ_64M);
+	ret = ave_boot(hw, SZ_128M);
 	if (!ret) {
 		msleep(500);
 		ave_service(hw);
