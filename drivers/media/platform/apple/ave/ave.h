@@ -100,7 +100,7 @@ struct ave_ctx {
 	struct ave_dev *ave;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *ctrl_bitrate;
-	struct v4l2_ctrl *ctrl_min_out;	/* MIN_BUFFERS_FOR_OUTPUT: 1 + B pictures */
+	struct v4l2_ctrl *ctrl_min_out;	/* MIN_BUFFERS_FOR_OUTPUT: 2 + B pictures */
 	struct v4l2_pix_format_mplane src_fmt;	/* OUTPUT: raw NV12 */
 	struct v4l2_pix_format_mplane dst_fmt;	/* CAPTURE: H.264 / HEVC */
 	struct v4l2_rect crop;			/* the visible part of the source */

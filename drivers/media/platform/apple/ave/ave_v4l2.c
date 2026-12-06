@@ -251,18 +251,20 @@ static int ave_s_selection(struct file *file, void *priv, struct v4l2_selection 
 	return 0;
 }
 
+/*
+ * The frame rate is the OUTPUT queue's (the stateful encoder interface): the
+ * coded formats do not offer a CAPTURE frame interval of their own
+ * (V4L2_FMT_FLAG_ENC_CAP_FRAME_INTERVAL), so G/S_PARM on CAPTURE is refused.
+ */
 static int ave_g_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 {
 	struct ave_ctx *ctx = file_to_ctx(file);
 	struct v4l2_fract *tpf;
 
-	if (V4L2_TYPE_IS_OUTPUT(a->type)) {
-		a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
-		tpf = &a->parm.output.timeperframe;
-	} else {
-		a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
-		tpf = &a->parm.capture.timeperframe;
-	}
+	if (!V4L2_TYPE_IS_OUTPUT(a->type))
+		return -EINVAL;
+	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	tpf = &a->parm.output.timeperframe;
 	tpf->numerator = ctx->fps_den;
 	tpf->denominator = ctx->fps_num;
 	return 0;
@@ -271,8 +273,10 @@ static int ave_g_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 static int ave_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 {
 	struct ave_ctx *ctx = file_to_ctx(file);
-	struct v4l2_fract *tpf = V4L2_TYPE_IS_OUTPUT(a->type) ? &a->parm.output.timeperframe :
-								 &a->parm.capture.timeperframe;
+	struct v4l2_fract *tpf = &a->parm.output.timeperframe;
+
+	if (!V4L2_TYPE_IS_OUTPUT(a->type))
+		return -EINVAL;
 
 	/* 1 to 240 frames per second */
 	if (tpf->numerator && tpf->denominator &&
@@ -370,9 +374,12 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 			return ave_hw_set_bitrate(ctx, ctrl->val);
 		return 0;
 	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
-		/* a group's frames are all queued before its anchor is coded */
+		/*
+		 * A group's frames are all queued before its anchor is coded;
+		 * vb2 allocates min_queued_buffers + 1 at least.
+		 */
 		if (ctx->ctrl_min_out)
-			__v4l2_ctrl_s_ctrl(ctx->ctrl_min_out, 1 + ctrl->val);
+			__v4l2_ctrl_s_ctrl(ctx->ctrl_min_out, 2 + ctrl->val);
 		return 0;
 	default:
 		return 0;	/* read when the stream starts */
@@ -454,7 +461,8 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 0, 51, 1, 10);
 	v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 0, 51, 1, 51);
 
-	c = v4l2_ctrl_new_std(h, ops, V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 1 + AVE_MAX_B, 1, 1);
+	/* the frames a group holds, and at least what vb2 allocates (min_queued_buffers + 1) */
+	c = v4l2_ctrl_new_std(h, ops, V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 2, 2 + AVE_MAX_B, 1, 2);
 	if (c)
 		c->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	ctx->ctrl_min_out = c;
@@ -567,6 +575,7 @@ static int ave_buf_prepare(struct vb2_buffer *vb)
 
 	if (vb2_plane_size(vb, 0) < f->plane_fmt[0].sizeimage)
 		return -EINVAL;
+	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;	/* progressive only */
 	if (V4L2_TYPE_IS_OUTPUT(vb->type)) {
 		if (!vb2_get_plane_payload(vb, 0))
 			vb2_set_plane_payload(vb, 0, f->plane_fmt[0].sizeimage);
@@ -602,9 +611,11 @@ static int ave_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct ave_ctx *ctx = vb2_get_drv_priv(q);
 
 	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
-	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
-		ctx->out_seq = 0;
-	} else {
+	/*
+	 * OUTPUT sequence numbers are given at QBUF, also to the buffers queued
+	 * before STREAMON: they start at 0 with the stream (reset at STREAMOFF).
+	 */
+	if (!V4L2_TYPE_IS_OUTPUT(q->type)) {
 		ctx->cap_seq = 0;
 		ctx->frame_num = 0;
 		ctx->headers_sent = false;
@@ -641,6 +652,7 @@ static void ave_stop_streaming(struct vb2_queue *q)
 			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
 		/* the source restarts: the next picture is a key frame */
 		ctx->force_idr = true;
+		ctx->out_seq = 0;
 	} else {
 		if (ctx->session)
 			ave_hw_session_stop(ctx);
