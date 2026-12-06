@@ -14,6 +14,38 @@
 #include "rmnet_map.h"
 #include "rmnet_handlers.h"
 
+/*
+ * Apple's baseband firmware (Mav13 on the iPhone 6s, MDM9625 on the iPhone 6)
+ * drops uplink QMAP packets that do not end in the 16-byte IP metadata trailer
+ * iOS appends: le16 type (3), u8 0, u8 service class, le32 flow id (no flow:
+ * 0xffffffff), 8 zero bytes. The QMAP length covers the trailer, padded to 4.
+ */
+static bool apple_trailer;
+module_param(apple_trailer, bool, 0644);
+MODULE_PARM_DESC(apple_trailer, "Append Apple's IP metadata trailer to uplink QMAP packets");
+
+static uint apple_trailer_class = 2;	/* best effort */
+module_param(apple_trailer_class, uint, 0644);
+MODULE_PARM_DESC(apple_trailer_class, "Service class index in the Apple trailer (default 2, best effort)");
+
+#define RMNET_APPLE_TRAILER_LEN 16
+
+static int rmnet_map_add_apple_trailer(struct sk_buff *skb)
+{
+	int need = RMNET_APPLE_TRAILER_LEN + 3;	/* + QMAP padding */
+	u8 *t;
+
+	if (skb_tailroom(skb) < need &&
+	    pskb_expand_head(skb, 0, need - skb_tailroom(skb), GFP_ATOMIC))
+		return -ENOMEM;
+
+	t = skb_put_zero(skb, RMNET_APPLE_TRAILER_LEN);
+	t[0] = 3;
+	t[3] = min_t(uint, apple_trailer_class, 0xff);
+	memset(t + 4, 0xff, 4);
+	return 0;
+}
+
 #define RMNET_IP_VERSION_4 0x40
 #define RMNET_IP_VERSION_6 0x60
 
@@ -160,8 +192,13 @@ static int rmnet_map_egress_handler(struct sk_buff *skb,
 		rmnet_map_checksum_uplink_packet(skb, port, orig_dev,
 						 csum_type);
 
-	map_header = rmnet_map_add_map_header(skb, additional_header_len,
-					      port, 0);
+	if (READ_ONCE(apple_trailer) && rmnet_map_add_apple_trailer(skb))
+		return -ENOMEM;
+
+	map_header = rmnet_map_add_map_header(skb, additional_header_len, port,
+					      READ_ONCE(apple_trailer) ?
+					      RMNET_MAP_ADD_PAD_BYTES :
+					      RMNET_MAP_NO_PAD_BYTES);
 	if (!map_header)
 		return -ENOMEM;
 
