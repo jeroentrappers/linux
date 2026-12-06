@@ -20,6 +20,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -137,7 +138,11 @@ struct apple_vxd {
 
 	/* decode jobs (debugfs job / out, tools/video/h264-job.py) */
 	struct vxd_buf vlc, intra, preload;
-	struct vxd_buf job_cmd, job_slice, job_coloc, job_out;
+	struct vxd_buf job_cmd, job_slice;
+	/* pictures kept across jobs (references): output surface + colocated buffer per picture slot */
+#define VXD_PICS 16
+	struct vxd_buf pic_out[VXD_PICS], pic_coloc[VXD_PICS];
+	int last_pic;
 	u8 *job_in;
 	size_t job_len;
 	u32 fence;
@@ -538,14 +543,39 @@ static const struct file_operations vxd_boot_fops = {
 struct vxd_job_hdr {
 	char magic[4];
 	u32 version, width, height, ncmd, nreloc, slice_len, render_flags, opmode, stride, uv_off, surface, coloc;
+	u32 pic;	/* version 2: picture slot this job decodes into (references: relocations 8 / 9 / 10, add = slot) */
 };
 
 static void vxd_job_free(struct apple_vxd *v)
 {
+	int i;
+
 	vxd_free(v, &v->job_cmd);
 	vxd_free(v, &v->job_slice);
-	vxd_free(v, &v->job_coloc);
-	vxd_free(v, &v->job_out);
+	for (i = 0; i < VXD_PICS; i++) {
+		vxd_free(v, &v->pic_out[i]);
+		vxd_free(v, &v->pic_coloc[i]);
+	}
+}
+
+/* the picture slot's buffers, allocated on first use with the job's sizes */
+static int vxd_pic_get(struct apple_vxd *v, u32 pic, u32 surface, u32 coloc)
+{
+	int ret = 0;
+
+	if (v->pic_out[pic].cpu && (v->pic_out[pic].size < PAGE_ALIGN(surface) ||
+				    v->pic_coloc[pic].size < PAGE_ALIGN(coloc))) {
+		/* a larger stream: a new buffer (its old decoder VA range is not reused until a reload) */
+		vxd_free(v, &v->pic_out[pic]);
+		vxd_free(v, &v->pic_coloc[pic]);
+	}
+	if (!v->pic_out[pic].cpu) {
+		ret = vxd_buf_new(v, &v->pic_out[pic], PAGE_ALIGN(surface));
+		ret = ret ?: vxd_buf_new(v, &v->pic_coloc[pic], PAGE_ALIGN(coloc));
+		if (!ret)
+			memset(v->pic_out[pic].cpu, 0x80, v->pic_out[pic].size);
+	}
+	return ret;
 }
 
 static int vxd_job_run(struct apple_vxd *v)
@@ -554,14 +584,19 @@ static int vxd_job_run(struct apple_vxd *v)
 	const u32 *rel, *cmd;
 	const u8 *slice;
 	u32 *c, msg[5], i;
+	ktime_t t0;
 	int ret;
 
-	if (v->job_len < sizeof(*h) || memcmp(h->magic, "VXDJ", 4) || h->version != 1)
+	size_t hsz = sizeof(*h) - (h->version == 1 ? 4 : 0);
+	u32 pic;
+
+	if (v->job_len < sizeof(*h) || memcmp(h->magic, "VXDJ", 4) || h->version < 1 || h->version > 2)
 		return -EINVAL;
-	if (h->ncmd > 0x10000 || h->nreloc > 64 || h->surface > SZ_16M || h->coloc > SZ_16M ||
-	    sizeof(*h) + h->nreloc * 12 + h->ncmd * 4 + h->slice_len != v->job_len)
+	pic = h->version >= 2 ? h->pic : 0;
+	if (pic >= VXD_PICS || h->ncmd > 0x10000 || h->nreloc > 64 || h->surface > SZ_16M || h->coloc > SZ_16M ||
+	    hsz + h->nreloc * 12 + h->ncmd * 4 + h->slice_len != v->job_len)
 		return -EINVAL;
-	rel = (const u32 *)(h + 1);
+	rel = (const u32 *)((const u8 *)h + hsz);
 	cmd = rel + h->nreloc * 3;
 	slice = (const u8 *)(cmd + h->ncmd);
 
@@ -580,18 +615,17 @@ static int vxd_job_run(struct apple_vxd *v)
 		if (ret)
 			return ret;
 	}
-	/* fresh buffers per job (bring-up: the decoder VA space is only reused after a reload) */
-	vxd_job_free(v);
+	/* command and slice buffers per job (bring-up: decoder VA space is only reused after a reload) */
+	vxd_free(v, &v->job_cmd);
+	vxd_free(v, &v->job_slice);
 	ret = vxd_buf_new(v, &v->job_cmd, PAGE_ALIGN(h->ncmd * 4));
 	ret = ret ?: vxd_buf_new(v, &v->job_slice, PAGE_ALIGN(h->slice_len + 64));
-	ret = ret ?: vxd_buf_new(v, &v->job_coloc, PAGE_ALIGN(h->coloc));
-	ret = ret ?: vxd_buf_new(v, &v->job_out, PAGE_ALIGN(h->surface));
+	ret = ret ?: vxd_pic_get(v, pic, h->surface, h->coloc);
 	if (ret)
 		return ret;
 	memset(v->intra.cpu, 0, SZ_64K);
 	memset(v->preload.cpu, 0, SZ_4K);
-	memset(v->job_coloc.cpu, 0, v->job_coloc.size);
-	memset(v->job_out.cpu, 0x80, v->job_out.size);	/* grey: untouched areas show */
+	memset(v->pic_coloc[pic].cpu, 0, v->pic_coloc[pic].size);
 	memset(v->job_slice.cpu, 0, v->job_slice.size);
 	memcpy(v->job_slice.cpu, slice, h->slice_len);
 	c = v->job_cmd.cpu;
@@ -606,9 +640,18 @@ static int vxd_job_run(struct apple_vxd *v)
 		case 2: va = v->vlc.va; break;
 		case 3: va = v->intra.va; break;
 		case 4: va = v->preload.va; break;
-		case 5: va = v->job_coloc.va; break;
-		case 6: va = v->job_out.va; break;
-		case 7: va = v->job_out.va + h->uv_off; break;
+		case 5: va = v->pic_coloc[pic].va; break;
+		case 6: va = v->pic_out[pic].va; break;
+		case 7: va = v->pic_out[pic].va + h->uv_off; break;
+		case 8:	/* reference picture slot add: luma, chroma, colocated */
+		case 9:
+		case 10:
+			if (add >= VXD_PICS || !v->pic_out[add].cpu)
+				return -EINVAL;
+			va = kind == 8 ? v->pic_out[add].va : kind == 9 ? v->pic_out[add].va + h->uv_off :
+			     v->pic_coloc[add].va;
+			add = 0;
+			break;
 		default: return -EINVAL;
 		}
 		c[word] = va + add;
@@ -622,6 +665,7 @@ static int vxd_job_run(struct apple_vxd *v)
 	msg[3] = lower_32_bits(v->pd.dma >> 8);
 	msg[4] = h->opmode;
 	v->msg_done = false;
+	t0 = ktime_get();
 	ret = vxd_send(v, msg);
 	if (ret)
 		return ret;
@@ -635,8 +679,10 @@ static int vxd_job_run(struct apple_vxd *v)
 		}
 	}
 	v->out_size = h->surface;
-	dev_info(v->dev, "job %u (%ux%u): reply 0x%02x %08x %08x %08x %08x\n", v->fence, h->width, h->height,
-		 (v->last_msg[0] >> 8) & 0xff, v->last_msg[0], v->last_msg[1], v->last_msg[2], v->last_msg[3]);
+	v->last_pic = pic;
+	dev_info(v->dev, "job %u (%ux%u): %lld us, reply 0x%02x %08x %08x %08x %08x\n", v->fence, h->width, h->height,
+		 ktime_us_delta(ktime_get(), t0), (v->last_msg[0] >> 8) & 0xff, v->last_msg[0], v->last_msg[1],
+		 v->last_msg[2], v->last_msg[3]);
 	return 0;
 }
 
@@ -686,7 +732,8 @@ static ssize_t vxd_out_read(struct file *f, char __user *buf, size_t len, loff_t
 	ssize_t ret;
 
 	mutex_lock(&v->lock);
-	ret = v->job_out.cpu ? simple_read_from_buffer(buf, len, ppos, v->job_out.cpu, v->out_size) : 0;
+	ret = v->pic_out[v->last_pic].cpu ?
+	      simple_read_from_buffer(buf, len, ppos, v->pic_out[v->last_pic].cpu, v->out_size) : 0;
 	mutex_unlock(&v->lock);
 	return ret;
 }
