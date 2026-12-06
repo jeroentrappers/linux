@@ -149,6 +149,7 @@ static inline struct ave_ctx *ave_fh_to_ctx(struct v4l2_fh *fh)
  * serialised by the mem2mem core (one job at a time), run_lock and ave->lock.
  */
 int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev);
+unsigned int ave_hw_max_bframes(struct ave_dev *ave);
 int ave_hw_boot_check(struct ave_dev *ave);
 void ave_hw_remove(struct ave_dev *ave);
 void ave_hw_suspend(struct ave_dev *ave);

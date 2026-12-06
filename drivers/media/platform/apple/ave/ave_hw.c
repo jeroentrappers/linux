@@ -687,6 +687,12 @@ struct ave_hw {
  * the first half minute after boot) a stream with B pictures had pictures
  * answered without their coded data, then a firmware exception.
  */
+/* B pictures between anchors this encoder codes (AppleAVEH8: none yet) */
+unsigned int ave_hw_max_bframes(struct ave_dev *ave)
+{
+	return ave->hw->var->codec_word ? AVE_MAX_B : 0;
+}
+
 unsigned int ave_hw_max_inflight(const struct ave_ctx *ctx)
 {
 	if (ctx->params.bframes || READ_ONCE(ctx->ave->hw->n_sessions) > 1)
@@ -2299,6 +2305,7 @@ static int h8_init(struct ave_hw *hw, struct ave_session *s, const struct ave_pa
 	put_unaligned_le32(big ? 2047 : 1023, vp + 0x10);
 	put_unaligned_le32(big ? 16 : 64, vp + 0x14);
 	put_unaligned_le32(big || s->cabac ? 0 : 576, vp + 0x18);
+	put_unaligned_le32(s->bframes, vp + 0x1c);	/* LowDelay (+0x20) stays 0, as iOS */
 	for (i = 0; i < s->n_recon; i++) {
 		put_unaligned_le32(s->recon[i].iova, vp + 0x24 + 8 * i);
 		put_unaligned_le32(s->sz.recon, vp + 0xac + 8 * i);
@@ -2350,6 +2357,7 @@ static int h8_init(struct ave_hw *hw, struct ave_session *s, const struct ave_pa
 	rc = cmd + H8_RC;
 	put_unaligned_le32(p->bitrate, rc + 0x00);
 	put_unaligned_le32(p->gop, rc + 0x04);
+	rc[0x0c] = !!s->bframes;		/* frame reordering */
 	put_unaligned_le32(fps, rc + 0x14);
 	put_unaligned_le32(fps, rc + 0x18);
 	put_unaligned_le32(1, rc + 0x2c);	/* real time */
@@ -3249,7 +3257,12 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 	if (p->aq)
 		s->tools |= HEVC_CU_QP_DELTA;	/* with QPMod, as iOS; alone it hangs */
 	ave_slice_map(s, p);
-	/* AppleAVEH8: no B pictures yet */
+	/*
+	 * AppleAVEH8: no B pictures yet. With them (BFrames, frame reordering,
+	 * L1 in the frame buffer list) the firmware never answers the first B
+	 * picture, as AVE2 without its second motion estimator (VP_DUAL_ME);
+	 * the A9's switch for that is not known yet.
+	 */
 	s->bframes = hw->var->codec_word ? min_t(u32, p->bframes, AVE_MAX_B) : 0;
 	s->n_recon = s->bframes ? 3 : 2;
 	s->ref_new = 0;			/* the first anchor writes set 1 */
@@ -3565,6 +3578,14 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 		put_unaligned_le32(s->recon[l0].iova, pm + 0x76c);
 		put_unaligned_le32(s->recon[l0].iova + s->sz.recon_luma, pm + 0x770);
 		put_unaligned_le32(s->colocated[l0].iova, pm + 0x774);
+		/* L1: B's later anchor; with B pictures a P's L1 is its L0, as for AVE2 */
+		if (s->bframes && type != AVE_PIC_IDR) {
+			u32 l1 = type == AVE_PIC_B ? r.l1 : r.l0;
+
+			put_unaligned_le32(s->recon[l1].iova, pm + 0x784);
+			put_unaligned_le32(s->recon[l1].iova + s->sz.recon_luma, pm + 0x788);
+			put_unaligned_le32(s->colocated[l1].iova, pm + 0x78c);
+		}
 		put_unaligned_le32(s->recon[r.cur].iova, pm + 0x790);
 		put_unaligned_le32(s->recon[r.cur].iova + s->sz.recon_luma, pm + 0x794);
 		put_unaligned_le32(s->colocated[r.cur].iova, pm + 0x798);
@@ -3581,7 +3602,7 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 		put_unaligned_le32(s->coded[s->slot].iova, pm + 0x7e4);
 		put_unaligned_le32(s->coded_hdr[s->slot].iova, pm + 0x7e8);
 		put_unaligned_le32(r.poc, pm + 0x7f0);
-		put_unaligned_le32(type == AVE_PIC_IDR ? 3 : 1, pm + 0x7f4);
+		put_unaligned_le32(type == AVE_PIC_IDR ? 3 : type == AVE_PIC_B ? 2 : 1, pm + 0x7f4);
 		if (!va)
 			va = vb2_plane_vaddr(&dst->vb2_buf, 0);
 		if (!va) {
