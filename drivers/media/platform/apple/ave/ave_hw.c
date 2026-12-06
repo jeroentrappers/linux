@@ -687,10 +687,19 @@ struct ave_hw {
  * the first half minute after boot) a stream with B pictures had pictures
  * answered without their coded data, then a firmware exception.
  */
-/* B pictures between anchors this encoder codes (AppleAVEH8: none yet) */
+/*
+ * AppleAVEH8's B pictures: without VideoParams +0x318 the firmware never
+ * answered the first B picture and the encoder stayed wedged until the next
+ * boot; with it they are untested so far, hence off unless asked for.
+ */
+static bool h8_bframes;
+module_param(h8_bframes, bool, 0444);
+MODULE_PARM_DESC(h8_bframes, "A8/A9: offer B pictures (VideoParams +0x318, untested)");
+
+/* B pictures between anchors this encoder codes */
 unsigned int ave_hw_max_bframes(struct ave_dev *ave)
 {
-	return ave->hw->var->codec_word ? AVE_MAX_B : 0;
+	return ave->hw->var->codec_word || h8_bframes ? AVE_MAX_B : 0;
 }
 
 unsigned int ave_hw_max_inflight(const struct ave_ctx *ctx)
@@ -2306,6 +2315,12 @@ static int h8_init(struct ave_hw *hw, struct ave_session *s, const struct ave_pa
 	put_unaligned_le32(big ? 16 : 64, vp + 0x14);
 	put_unaligned_le32(big || s->cabac ? 0 : 576, vp + 0x18);
 	put_unaligned_le32(s->bframes, vp + 0x1c);	/* LowDelay (+0x20) stays 0, as iOS */
+	/*
+	 * The second motion estimator (iOS: on with B pictures): the firmware
+	 * programs L1 and the second estimator only with it, and a B picture
+	 * without it never finishes (as AVE2 without VP_DUAL_ME).
+	 */
+	vp[0x318] = !!s->bframes;
 	for (i = 0; i < s->n_recon; i++) {
 		put_unaligned_le32(s->recon[i].iova, vp + 0x24 + 8 * i);
 		put_unaligned_le32(s->sz.recon, vp + 0xac + 8 * i);
@@ -3257,13 +3272,7 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 	if (p->aq)
 		s->tools |= HEVC_CU_QP_DELTA;	/* with QPMod, as iOS; alone it hangs */
 	ave_slice_map(s, p);
-	/*
-	 * AppleAVEH8: no B pictures yet. With them (BFrames, frame reordering,
-	 * L1 in the frame buffer list) the firmware never answers the first B
-	 * picture, as AVE2 without its second motion estimator (VP_DUAL_ME);
-	 * the A9's switch for that is not known yet.
-	 */
-	s->bframes = hw->var->codec_word ? min_t(u32, p->bframes, AVE_MAX_B) : 0;
+	s->bframes = min_t(u32, p->bframes, ave_hw_max_bframes(ctx->ave));
 	s->n_recon = s->bframes ? 3 : 2;
 	s->ref_new = 0;			/* the first anchor writes set 1 */
 	s->ref_old = -1;
