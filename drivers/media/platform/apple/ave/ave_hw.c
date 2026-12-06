@@ -1634,7 +1634,8 @@ static void avc_colour(const struct ave_params *p, u8 *prim, u8 *xfer, u8 *matri
 }
 
 /* fill the SPS and PPS structs of AVC_INIT and write their bits there and in s->headers */
-static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *init)
+static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *sps, u8 *pps,
+		       unsigned int sps_max)
 {
 	unsigned int i;
 	u8 rbsp[256] = {}, prim, xfer, matrix;
@@ -1655,47 +1656,47 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	crop_b = (s->hmb * 16 - p->crop.height - p->crop.top) / 2;
 	avc_colour(p, &prim, &xfer, &matrix, &full);
 
-	put_unaligned_le32(profile_idc, init + SPS_PROFILE);
-	put_unaligned_le32(baseline, init + SPS_CONSTRAINT(0));
-	put_unaligned_le32(baseline || !high, init + SPS_CONSTRAINT(1));
-	put_unaligned_le32(level_idc, init + SPS_LEVEL);
-	put_unaligned_le32(1, init + SPS_CHROMA_FORMAT);
-	put_unaligned_le32(s->log2_max_frame_num - 4, init + SPS_LOG2_MAX_FRAME_NUM);
+	put_unaligned_le32(profile_idc, sps + (SPS_PROFILE - SPS));
+	put_unaligned_le32(baseline, sps + (SPS_CONSTRAINT(0) - SPS));
+	put_unaligned_le32(baseline || !high, sps + (SPS_CONSTRAINT(1) - SPS));
+	put_unaligned_le32(level_idc, sps + (SPS_LEVEL - SPS));
+	put_unaligned_le32(1, sps + (SPS_CHROMA_FORMAT - SPS));
+	put_unaligned_le32(s->log2_max_frame_num - 4, sps + (SPS_LOG2_MAX_FRAME_NUM - SPS));
 	/*
 	 * Without B pictures POC type 2 (output order = decoding order); with
 	 * them type 0, the POC (display number from the IDR) in each slice
 	 * header, and the two anchors as references.
 	 */
-	put_unaligned_le32(s->bframes ? 0 : 2, init + SPS_POC_TYPE);
-	put_unaligned_le32(AVC_LOG2_MAX_POC - 4, init + SPS_LOG2_MAX_POC);
-	put_unaligned_le32(s->bframes ? 2 : 1, init + SPS_MAX_NUM_REF);
-	put_unaligned_le32(s->wmb - 1, init + SPS_WIDTH_MBS);
-	put_unaligned_le32(s->hmb - 1, init + SPS_HEIGHT_MBS);
-	put_unaligned_le32(1, init + SPS_FRAME_MBS_ONLY);
-	put_unaligned_le32(1, init + SPS_DIRECT_8X8);
+	put_unaligned_le32(s->bframes ? 0 : 2, sps + (SPS_POC_TYPE - SPS));
+	put_unaligned_le32(AVC_LOG2_MAX_POC - 4, sps + (SPS_LOG2_MAX_POC - SPS));
+	put_unaligned_le32(s->bframes ? 2 : 1, sps + (SPS_MAX_NUM_REF - SPS));
+	put_unaligned_le32(s->wmb - 1, sps + (SPS_WIDTH_MBS - SPS));
+	put_unaligned_le32(s->hmb - 1, sps + (SPS_HEIGHT_MBS - SPS));
+	put_unaligned_le32(1, sps + (SPS_FRAME_MBS_ONLY - SPS));
+	put_unaligned_le32(1, sps + (SPS_DIRECT_8X8 - SPS));
 	/*
 	 * The quantiser's weights: the firmware programs 0x10000 / w and w from
 	 * these lists whether or not the stream signals a matrix (0 quantises
 	 * everything away). Flat 16, H.264's default without matrices.
 	 */
 	for (i = 0; i < SPS_N_SCALING; i++)
-		put_unaligned_le16(16, init + SPS_SCALING_LISTS + 2 * i);
-	init[SPS_VUI] = 1;
-	init[SPS_VIDEO_SIGNAL] = 1;
-	put_unaligned_le32(5, init + SPS_VIDEO_FORMAT);
-	put_unaligned_le32(full, init + SPS_FULL_RANGE);
-	init[SPS_COLOUR_DESC] = 1;
-	put_unaligned_le32(prim, init + SPS_PRIMARIES);
-	put_unaligned_le32(xfer, init + SPS_TRANSFER);
-	put_unaligned_le32(matrix, init + SPS_MATRIX);
-	init[SPS_TIMING] = 1;
-	init[SPS_RESTRICTION] = 1;
+		put_unaligned_le16(16, sps + (SPS_SCALING_LISTS - SPS) + 2 * i);
+	sps[SPS_VUI - SPS] = 1;
+	sps[SPS_VIDEO_SIGNAL - SPS] = 1;
+	put_unaligned_le32(5, sps + (SPS_VIDEO_FORMAT - SPS));
+	put_unaligned_le32(full, sps + (SPS_FULL_RANGE - SPS));
+	sps[SPS_COLOUR_DESC - SPS] = 1;
+	put_unaligned_le32(prim, sps + (SPS_PRIMARIES - SPS));
+	put_unaligned_le32(xfer, sps + (SPS_TRANSFER - SPS));
+	put_unaligned_le32(matrix, sps + (SPS_MATRIX - SPS));
+	sps[SPS_TIMING - SPS] = 1;
+	sps[SPS_RESTRICTION - SPS] = 1;
 	if (crop_r || crop_b || p->crop.left || p->crop.top) {
-		init[SPS_CROP] = 1;
-		put_unaligned_le32(p->crop.left / 2, init + SPS_CROP + 4);
-		put_unaligned_le32(crop_r, init + SPS_CROP + 8);
-		put_unaligned_le32(p->crop.top / 2, init + SPS_CROP + 12);
-		put_unaligned_le32(crop_b, init + SPS_CROP + 16);
+		sps[SPS_CROP - SPS] = 1;
+		put_unaligned_le32(p->crop.left / 2, sps + (SPS_CROP - SPS) + 4);
+		put_unaligned_le32(crop_r, sps + (SPS_CROP - SPS) + 8);
+		put_unaligned_le32(p->crop.top / 2, sps + (SPS_CROP - SPS) + 12);
+		put_unaligned_le32(crop_b, sps + (SPS_CROP - SPS) + 16);
 	}
 
 	/* seq_parameter_set_rbsp() */
@@ -1727,8 +1728,8 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	bw_ue(&b, s->hmb - 1);
 	bw_put(&b, 1, 1);			/* frame_mbs_only_flag */
 	bw_put(&b, 1, 1);			/* direct_8x8_inference_flag */
-	bw_put(&b, init[SPS_CROP], 1);
-	if (init[SPS_CROP]) {
+	bw_put(&b, sps[SPS_CROP - SPS], 1);
+	if (sps[SPS_CROP - SPS]) {
 		bw_ue(&b, p->crop.left / 2);
 		bw_ue(&b, crop_r);
 		bw_ue(&b, p->crop.top / 2);
@@ -1766,16 +1767,16 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	bw_trailing(&b);
 	if (b.overflow)
 		return -ENOSPC;
-	n1 = nal_wrap(init + SPS_BYTES, 0x200, 0x67, rbsp, b.bits / 8);
+	n1 = nal_wrap(sps + (SPS_BYTES - SPS), sps_max, 0x67, rbsp, b.bits / 8);
 	if (n1 < 0)
 		return n1;
-	put_unaligned_le32(n1 * 8, init + SPS_BITS);
+	put_unaligned_le32(n1 * 8, sps + (SPS_BITS - SPS));
 
 	memset(rbsp, 0, sizeof(rbsp));
 	b = (struct bitw){ rbsp, sizeof(rbsp) };
-	put_unaligned_le32(s->cabac, init + PPS_CABAC);
-	init[PPS_DEBLOCKING_CTRL] = s->deblock_ctrl;
-	init[PPS_TRANSFORM_8X8] = s->transform_8x8;
+	put_unaligned_le32(s->cabac, pps + (PPS_CABAC - PPS));
+	pps[PPS_DEBLOCKING_CTRL - PPS] = s->deblock_ctrl;
+	pps[PPS_TRANSFORM_8X8 - PPS] = s->transform_8x8;
 	/* pic_parameter_set_rbsp() */
 	bw_ue(&b, 0);				/* pic_parameter_set_id */
 	bw_ue(&b, 0);				/* seq_parameter_set_id */
@@ -1800,15 +1801,15 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	bw_trailing(&b);
 	if (b.overflow)
 		return -ENOSPC;
-	n2 = nal_wrap(init + PPS_BYTES, 0x100, 0x68, rbsp, b.bits / 8);
+	n2 = nal_wrap(pps + (PPS_BYTES - PPS), 0x100, 0x68, rbsp, b.bits / 8);
 	if (n2 < 0)
 		return n2;
-	put_unaligned_le32(n2 * 8, init + PPS_BITS);
+	put_unaligned_le32(n2 * 8, pps + (PPS_BITS - PPS));
 
 	if (n1 + n2 > sizeof(s->headers))
 		return -ENOSPC;
-	memcpy(s->headers, init + SPS_BYTES, n1);
-	memcpy(s->headers + n1, init + PPS_BYTES, n2);
+	memcpy(s->headers, sps + (SPS_BYTES - SPS), n1);
+	memcpy(s->headers + n1, pps + (PPS_BYTES - PPS), n2);
 	s->headers_len = n1 + n2;
 	return 0;
 }
@@ -2191,7 +2192,7 @@ static int avc_init(struct ave_hw *hw, struct ave_session *s, const struct ave_p
 		return -ENOMEM;
 	ave_cmd_header(cmd, CMD_AVC_INIT, s->client, CODEC_AVC, PLANE_CONFIG, 0);
 	/* the SPS and PPS first: they decide CABAC and the 8x8 transform */
-	ret = avc_headers(s, p, cmd);
+	ret = avc_headers(s, p, cmd + SPS, cmd + PPS, 0x200);
 	if (ret) {
 		kfree(cmd);
 		return ret;
