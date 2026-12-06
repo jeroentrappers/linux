@@ -102,13 +102,10 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 		return -EINVAL;
 	}
 
-	/*
-	 * DT advertises h264-playback-level = 42: 1920x1088 [E].  Tile
-	 * decode could lift this, but is not explored yet.
-	 */
+	/* The picture size registers' 12-bit fields (apple-vxd.h) */
 	if (sps->pic_width_in_mbs_minus1 > (APPLE_VXD_MAX_PIC_W / 16 - 1) ||
 	    sps->pic_height_in_map_units_minus1 > (APPLE_VXD_MAX_PIC_H / 16 - 1)) {
-		dev_dbg(vxd->dev, "sps: %ux%u exceeds level 4.2\n",
+		dev_dbg(vxd->dev, "sps: %ux%u too large\n",
 			(sps->pic_width_in_mbs_minus1 + 1) * 16,
 			(sps->pic_height_in_map_units_minus1 + 1) * 16);
 		return -EINVAL;

@@ -337,7 +337,7 @@ static int apple_vxd_do_try_output_fmt(struct apple_vxd_ctx *ctx,
 
 	/*
 	 * One access unit per buffer (frame-based decode): one byte per
-	 * pixel covers a level 4.2 1080p intra picture (about 2 MiB),
+	 * pixel covers an intra picture (about 2 MiB at 1080p, 8 MiB at 4K),
 	 * userspace such as GStreamer leaves sizeimage to the driver.
 	 */
 	pix_mp->plane_fmt[0].sizeimage =

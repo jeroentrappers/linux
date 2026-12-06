@@ -50,14 +50,16 @@
 struct firmware;
 
 /*
- * DT advertises h264-playback-level = 42: H.264 level 4.2, 1920x1088 [E].
- * Tile decode exists (H264DecoderSupportsTileDecode = true) and could lift
- * the pixel bound, but that path is not explored yet.
+ * The picture size registers hold (size - 1) in 12 bits, so 4096x4096 at
+ * most; Apple's kext decodes a 4K picture whole, as a 1080p one [E].  The
+ * DT's h264-playback-level (42 on the A9) is a hint for userspace: no
+ * driver reads it, and its "tile decode" composes HEIC grids, not large
+ * pictures.
  */
 #define APPLE_VXD_MIN_PIC_W		16
 #define APPLE_VXD_MIN_PIC_H		16
-#define APPLE_VXD_MAX_PIC_W		1920
-#define APPLE_VXD_MAX_PIC_H		1088
+#define APPLE_VXD_MAX_PIC_W		4096
+#define APPLE_VXD_MAX_PIC_H		4096
 
 /* Output image formats: the stream's chroma format and bit depth. */
 enum apple_vxd_image_fmt {
