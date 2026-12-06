@@ -24,6 +24,8 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/vmalloc.h>
+#include <linux/wait.h>
 
 /* MTX */
 #define VXD_MTX_ENABLE			0x000
@@ -90,6 +92,8 @@
 #define VXD_MSG_PADDING			0x00
 
 #define VXD_FW_NAME			"apple/vxd-t7000.bin"
+#define VXD_VLC_NAME			"apple/vxd-t7000-vlc.bin"
+#define VXD_JOB_MAX			SZ_1M
 #define VXD_FW_SIZE			0xe000
 #define VXD_FW_PC			0x80900000
 #define VXD_MMU_NPT			0x100	/* 1 GB of decoder VA (AppleVXD393 for < 2 GB of RAM) */
@@ -130,6 +134,17 @@ struct apple_vxd {
 	struct vxd_buf fw, rendec_a, rendec_b, nalu;
 	u32 to_mtx_off, to_mtx_size, to_host_off, to_host_size;
 	u32 msgs;
+
+	/* decode jobs (debugfs job / out, tools/video/h264-job.py) */
+	struct vxd_buf vlc, intra, preload;
+	struct vxd_buf job_cmd, job_slice, job_coloc, job_out;
+	u8 *job_in;
+	size_t job_len;
+	u32 fence;
+	u32 last_msg[8];
+	bool msg_done;
+	wait_queue_head_t msg_wq;
+	u32 out_size;
 };
 
 static u32 vxd_rd(struct apple_vxd *v, u32 off)
@@ -363,6 +378,11 @@ static void vxd_drain(struct apple_vxd *v)
 		dev_info(v->dev, "fw msg 0x%02x (%u bytes): %08x %08x %08x %08x %08x\n", (w0 >> 8) & 0xff, w0 & 0x7f,
 			 w[0], w[1], w[2], w[3], w[4]);
 		v->msgs++;
+		if (((w0 >> 8) & 0xff) >= 0xc0) {	/* CMD_COMPLETED / FAILED / HW_PANIC ... */
+			memcpy(v->last_msg, w, sizeof(v->last_msg));
+			v->msg_done = true;
+			wake_up(&v->msg_wq);
+		}
 		rd = (rd + (nw ? nw : 1)) % v->to_host_size;
 		vxd_wr(v, VXD_COMMS_TO_HOST_RD, rd);
 		wr = vxd_rd(v, VXD_COMMS_TO_HOST_WR);
@@ -513,6 +533,169 @@ static const struct file_operations vxd_boot_fops = {
 	.open = simple_open,
 };
 
+
+/* a decode job from tools/video/h264-job.py: header, relocations, command words, slice bytes */
+struct vxd_job_hdr {
+	char magic[4];
+	u32 version, width, height, ncmd, nreloc, slice_len, render_flags, opmode, stride, uv_off, surface, coloc;
+};
+
+static void vxd_job_free(struct apple_vxd *v)
+{
+	vxd_free(v, &v->job_cmd);
+	vxd_free(v, &v->job_slice);
+	vxd_free(v, &v->job_coloc);
+	vxd_free(v, &v->job_out);
+}
+
+static int vxd_job_run(struct apple_vxd *v)
+{
+	const struct vxd_job_hdr *h = (const void *)v->job_in;
+	const u32 *rel, *cmd;
+	const u8 *slice;
+	u32 *c, msg[5], i;
+	int ret;
+
+	if (v->job_len < sizeof(*h) || memcmp(h->magic, "VXDJ", 4) || h->version != 1)
+		return -EINVAL;
+	if (h->ncmd > 0x10000 || h->nreloc > 64 || h->surface > SZ_16M || h->coloc > SZ_16M ||
+	    sizeof(*h) + h->nreloc * 12 + h->ncmd * 4 + h->slice_len != v->job_len)
+		return -EINVAL;
+	rel = (const u32 *)(h + 1);
+	cmd = rel + h->nreloc * 3;
+	slice = (const u8 *)(cmd + h->ncmd);
+
+	if (!v->vlc.cpu) {
+		const struct firmware *fw;
+
+		ret = request_firmware(&fw, VXD_VLC_NAME, v->dev);
+		if (ret)
+			return ret;
+		ret = fw->size == 0x440 ? vxd_buf_new(v, &v->vlc, SZ_4K) : -EINVAL;
+		if (!ret)
+			memcpy(v->vlc.cpu, fw->data, fw->size);
+		release_firmware(fw);
+		ret = ret ?: vxd_buf_new(v, &v->intra, SZ_64K);
+		ret = ret ?: vxd_buf_new(v, &v->preload, SZ_4K);
+		if (ret)
+			return ret;
+	}
+	/* fresh buffers per job (bring-up: the decoder VA space is only reused after a reload) */
+	vxd_job_free(v);
+	ret = vxd_buf_new(v, &v->job_cmd, PAGE_ALIGN(h->ncmd * 4));
+	ret = ret ?: vxd_buf_new(v, &v->job_slice, PAGE_ALIGN(h->slice_len + 64));
+	ret = ret ?: vxd_buf_new(v, &v->job_coloc, PAGE_ALIGN(h->coloc));
+	ret = ret ?: vxd_buf_new(v, &v->job_out, PAGE_ALIGN(h->surface));
+	if (ret)
+		return ret;
+	memset(v->intra.cpu, 0, SZ_64K);
+	memset(v->preload.cpu, 0, SZ_4K);
+	memset(v->job_coloc.cpu, 0, v->job_coloc.size);
+	memset(v->job_out.cpu, 0x80, v->job_out.size);	/* grey: untouched areas show */
+	memset(v->job_slice.cpu, 0, v->job_slice.size);
+	memcpy(v->job_slice.cpu, slice, h->slice_len);
+	c = v->job_cmd.cpu;
+	memcpy(c, cmd, h->ncmd * 4);
+	for (i = 0; i < h->nreloc; i++) {
+		u32 word = rel[i * 3], kind = rel[i * 3 + 1], add = rel[i * 3 + 2], va;
+
+		if (word >= h->ncmd)
+			return -EINVAL;
+		switch (kind) {
+		case 1: va = v->job_slice.va; break;
+		case 2: va = v->vlc.va; break;
+		case 3: va = v->intra.va; break;
+		case 4: va = v->preload.va; break;
+		case 5: va = v->job_coloc.va; break;
+		case 6: va = v->job_out.va; break;
+		case 7: va = v->job_out.va + h->uv_off; break;
+		default: return -EINVAL;
+		}
+		c[word] = va + add;
+	}
+	wmb();
+
+	v->fence = (v->fence + 1) & 0xffff;
+	msg[0] = 0x14 | VXD_MSG_RENDER << 8 | v->fence << 16;
+	msg[1] = (h->render_flags & 0xffff) | h->ncmd << 16;
+	msg[2] = v->job_cmd.va;
+	msg[3] = lower_32_bits(v->pd.dma >> 8);
+	msg[4] = h->opmode;
+	v->msg_done = false;
+	ret = vxd_send(v, msg);
+	if (ret)
+		return ret;
+	if (!wait_event_timeout(v->msg_wq, v->msg_done, msecs_to_jiffies(1000))) {
+		vxd_drain(v);	/* in case the interrupt did not come */
+		if (!v->msg_done) {
+			dev_err(v->dev, "job %u: no completion; to-MTX rd %u wr %u, FW_STATUS 0x%08x, IRQ 0x%08x, MMU 0x%08x\n",
+				v->fence, vxd_rd(v, VXD_COMMS_TO_MTX_RD), vxd_rd(v, VXD_COMMS_TO_MTX_WR),
+				vxd_rd(v, VXD_COMMS_FW_STATUS), vxd_rd(v, VXD_INTERRUPT_STATUS), vxd_rd(v, VXD_MMU_STATUS));
+			return -ETIMEDOUT;
+		}
+	}
+	v->out_size = h->surface;
+	dev_info(v->dev, "job %u (%ux%u): reply 0x%02x %08x %08x %08x %08x\n", v->fence, h->width, h->height,
+		 (v->last_msg[0] >> 8) & 0xff, v->last_msg[0], v->last_msg[1], v->last_msg[2], v->last_msg[3]);
+	return 0;
+}
+
+static ssize_t vxd_job_write(struct file *f, const char __user *buf, size_t len, loff_t *ppos)
+{
+	struct apple_vxd *v = file_inode(f)->i_private;
+
+	if (*ppos + len > VXD_JOB_MAX)
+		return -EFBIG;
+	mutex_lock(&v->lock);
+	if (!v->job_in)
+		v->job_in = vzalloc(VXD_JOB_MAX);
+	if (!v->job_in || copy_from_user(v->job_in + *ppos, buf, len)) {
+		mutex_unlock(&v->lock);
+		return -EFAULT;
+	}
+	*ppos += len;
+	v->job_len = *ppos;
+	mutex_unlock(&v->lock);
+	return len;
+}
+
+static int vxd_job_release(struct inode *inode, struct file *f)
+{
+	struct apple_vxd *v = inode->i_private;
+	int ret;
+
+	if (!(f->f_mode & FMODE_WRITE))
+		return 0;
+	mutex_lock(&v->lock);
+	ret = v->up ? vxd_job_run(v) : -ENODEV;
+	if (ret)
+		dev_err(v->dev, "job: %d\n", ret);
+	mutex_unlock(&v->lock);
+	return 0;
+}
+
+static const struct file_operations vxd_job_fops = {
+	.open = simple_open,
+	.write = vxd_job_write,
+	.release = vxd_job_release,
+};
+
+static ssize_t vxd_out_read(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	struct apple_vxd *v = file_inode(f)->i_private;
+	ssize_t ret;
+
+	mutex_lock(&v->lock);
+	ret = v->job_out.cpu ? simple_read_from_buffer(buf, len, ppos, v->job_out.cpu, v->out_size) : 0;
+	mutex_unlock(&v->lock);
+	return ret;
+}
+
+static const struct file_operations vxd_out_fops = {
+	.open = simple_open,
+	.read = vxd_out_read,
+};
+
 static int vxd_regs_show(struct seq_file *s, void *unused)
 {
 	struct apple_vxd *v = s->private;
@@ -542,6 +725,7 @@ static int apple_vxd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	v->dev = dev;
 	mutex_init(&v->lock);
+	init_waitqueue_head(&v->msg_wq);
 	v->regs = devm_platform_ioremap_resource_byname(pdev, "vxd");
 	if (IS_ERR(v->regs))
 		return PTR_ERR(v->regs);
@@ -572,6 +756,8 @@ static int apple_vxd_probe(struct platform_device *pdev)
 	v->dbg = debugfs_create_dir("apple-vxd-t7000", NULL);
 	debugfs_create_file("boot", 0200, v->dbg, v, &vxd_boot_fops);
 	debugfs_create_file("regs", 0400, v->dbg, v, &vxd_regs_fops);
+	debugfs_create_file("job", 0200, v->dbg, v, &vxd_job_fops);
+	debugfs_create_file("out", 0400, v->dbg, v, &vxd_out_fops);
 	dev_info(dev, "A8 VXD decoder: bring-up driver, nothing touched until debugfs apple-vxd-t7000/boot\n");
 	return 0;
 }
@@ -587,6 +773,11 @@ static void apple_vxd_remove(struct platform_device *pdev)
 		vxd_reset(v);
 		pm_runtime_put_sync(v->dev);
 	}
+	vxd_job_free(v);
+	vxd_free(v, &v->preload);
+	vxd_free(v, &v->intra);
+	vxd_free(v, &v->vlc);
+	vfree(v->job_in);
 	vxd_free(v, &v->nalu);
 	vxd_free(v, &v->rendec_b);
 	vxd_free(v, &v->rendec_a);
@@ -615,3 +806,4 @@ module_platform_driver(apple_vxd_driver);
 MODULE_DESCRIPTION("Apple A8 (T7000) VXD video decoder bring-up driver");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(VXD_FW_NAME);
+MODULE_FIRMWARE(VXD_VLC_NAME);
