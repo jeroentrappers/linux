@@ -3685,6 +3685,236 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 	return 0;
 }
 
+
+/*
+ * TEST ONLY (boot_check on the A8/A9): one 192x96 IDR at QP 26 through
+ * AppleAVEH8's INIT and ENCODE (layouts from Apple's kext and encoder
+ * library), with iOS's buffer sizes; the coded slice and the SPS/PPS are
+ * printed for a decoder on the host.
+ */
+#define H8_CMD_INIT		0xe03
+#define H8_CMD_ENCODE		0xe04
+#define H8_ANS_INIT		0xe0c
+#define H8_ANS_ENCODE		0xe09
+#define H8_INIT_SIZE		0x109c
+#define H8_ENCODE_SIZE		0xeb8
+#define H8_VP			0x14
+#define H8_RC			0x354
+#define H8_SPS			0x968
+#define H8_PPS			0xf14
+#define H8_SH			0x14
+#define H8_PM			0x698
+
+struct h8_buf { void *va; u32 rel, size; };
+
+static int h8_get(struct ave_hw *hw, struct ave_heap *h, struct h8_buf *b, u32 size)
+{
+	b->size = size;
+	b->va = ave_alloc(hw, h, size, &b->rel);
+	if (!b->va)
+		return -ENOMEM;
+	memset(b->va, 0, size);
+	return 0;
+}
+
+static void h8_idr_test(struct ave_hw *hw)
+{
+	const u32 w = 192, h = 96, q = 26;
+	static const u16 round[][8] = {
+		{ 682, 682, 682, 682, 682, 682, 682, 682 },
+		{ 342, 342, 682, 682, 342, 342, 682, 682 },
+		{ 682, 682, 342, 342, 682, 682, 342, 342 },
+	};
+	struct h8_buf recon[2], col[2], coded, cdh, nbr[3], cavlc[8], sps, src, tab;
+	struct ave_params *p = NULL;
+	struct ave_session *s = NULL;
+	u8 *init = NULL, *enc = NULL, *vp, *rc, *pm;
+	u32 i, k, n = 0, pad;
+	int ret;
+
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	init = kzalloc(H8_INIT_SIZE, GFP_KERNEL);
+	enc = kzalloc(H8_ENCODE_SIZE + 4, GFP_KERNEL);
+	if (!p || !s || !init || !enc)
+		goto out;
+	ret = 0;
+	for (i = 0; i < 2 && !ret; i++)
+		ret = h8_get(hw, &hw->area, &recon[i], w * h * 3 / 2) ?:
+		      h8_get(hw, &hw->area, &col[i], (w * h / 2) & ~0x7f);
+	for (i = 0; i < 3 && !ret; i++)
+		ret = h8_get(hw, &hw->area, &nbr[i], 0x4000);
+	for (i = 0; i < 8 && !ret; i++)
+		ret = h8_get(hw, &hw->area, &cavlc[i], 0x180000);
+	ret = ret ?: h8_get(hw, &hw->area, &coded, 0x74000) ?:
+		     h8_get(hw, &hw->area, &cdh, 0x1000) ?:
+		     h8_get(hw, &hw->area, &sps, 0x1000) ?:
+		     h8_get(hw, &hw->area, &src, w * h * 3 / 2) ?:
+		     h8_get(hw, &hw->shared, &tab, 0x2d80);
+	if (ret) {
+		dev_err(hw->dev, "IDR test: no buffers\n");
+		goto out;
+	}
+	coded.size = 0x71000;	/* iOS: page-aligned max(w*h*3/2, 0x70800) */
+	/* a source: a gradient, grey chroma */
+	for (i = 0; i < w * h; i++)
+		((u8 *)src.va)[i] = (i % w) + (i / w);
+	memset(src.va + w * h, 0x80, w * h / 2);
+	/* the offset/scale tables, as iOS's library builds them (usage 0) */
+	for (i = 0; i < 0x2d80 / 4; i++)
+		put_unaligned_le32(0x01000001, tab.va + 4 * i);
+	for (i = 0; i < 52; i++)
+		put_unaligned_le32(0x01000001 | avc_lambda[i] << 4, tab.va + 0x64 * i);
+
+	/* INIT */
+	h8_cmd_header(init, H8_CMD_INIT, 0, 0, 0);
+	vp = init + H8_VP;
+	put_unaligned_le32(w, vp + 0x00);
+	put_unaligned_le32(h, vp + 0x04);
+	put_unaligned_le32(0xf, vp + 0x08);
+	put_unaligned_le32(1023, vp + 0x10);
+	put_unaligned_le32(64, vp + 0x14);
+	put_unaligned_le32(576, vp + 0x18);
+	for (i = 0; i < 2; i++) {
+		put_unaligned_le32(ave_iova(hw, recon[i].rel), vp + 0x24 + 8 * i);
+		put_unaligned_le32(recon[i].size, vp + 0xac + 8 * i);
+		put_unaligned_le32(ave_iova(hw, col[i].rel), vp + 0x184 + 4 * i);
+		put_unaligned_le32(col[i].size, vp + 0x1c8 + 4 * i);
+	}
+	put_unaligned_le32(ave_iova(hw, coded.rel), vp + 0x134);
+	put_unaligned_le32(coded.size, vp + 0x148);
+	put_unaligned_le32(ave_iova(hw, cdh.rel), vp + 0x15c);
+	put_unaligned_le32(cdh.size, vp + 0x170);
+	for (i = 0; i < 3; i++) {
+		put_unaligned_le32(ave_iova(hw, nbr[i].rel), vp + 0x214 + 8 * i);
+		put_unaligned_le32(nbr[i].size, vp + 0x218 + 8 * i);
+	}
+	for (k = 0; k < 4; k++)
+		for (i = 0; i < 2; i++) {
+			put_unaligned_le32(ave_iova(hw, cavlc[2 * k + i].rel), vp + 0x22c + 8 * k + 4 * i);
+			put_unaligned_le32(cavlc[2 * k + i].size, vp + 0x24c + 8 * k + 4 * i);
+		}
+	put_unaligned_le32(ave_iova(hw, sps.rel), vp + 0x26c);
+	put_unaligned_le32(sps.size, vp + 0x270);
+	put_unaligned_le32(2, vp + 0x27c);
+	vp[0x28b] = 1;
+	put_unaligned_le32(tab.rel, vp + 0x28c);
+	vp[0x290] = 1;
+	put_unaligned_le32(tab.rel + 0x1450, vp + 0x294);
+	put_unaligned_le32(tab.rel + 0x2560, vp + 0x298);
+	put_unaligned_le32(tab.rel + 0x1e10, vp + 0x29c);
+	put_unaligned_le32(tab.rel + 0x16c0, vp + 0x2a0);
+	vp[0x2a4] = 1;
+	put_unaligned_le32(tab.rel + 0x28a0, vp + 0x2a8);
+	vp[0x2ac] = 1;
+	put_unaligned_le32(tab.rel + 0x2a40, vp + 0x2b0);
+	put_unaligned_le32(3, vp + 0x2b8);
+	put_unaligned_le32(6, vp + 0x2c0);
+	for (k = 0; k < 3; k++)
+		for (i = 0; i < 8; i++)
+			put_unaligned_le16(round[k][i], vp + 0x2c4 + 0x10 * k + 2 * i);
+	for (i = 0; i < 4; i++)
+		put_unaligned_le16(682, vp + 0x2f4 + 2 * i);
+	put_unaligned_le16(342, vp + 0x2fc);
+	put_unaligned_le16(342, vp + 0x2fe);
+	/* rate control off: fixed QP */
+	rc = init + H8_RC;
+	put_unaligned_le32(1000000, rc + 0x00);
+	put_unaligned_le32(1, rc + 0x04);
+	put_unaligned_le32(30, rc + 0x14);
+	put_unaligned_le32(30, rc + 0x18);
+	put_unaligned_le32(1, rc + 0x2c);
+	for (i = 0; i < 5; i++)
+		put_unaligned_le32(1024, rc + 0x34 + 4 * i);
+	put_unaligned_le32(q, rc + 0x50);
+	put_unaligned_le32(q, rc + 0x54);
+	put_unaligned_le32(q, rc + 0x58);
+	avc_qp_tables(rc + 0x5c);
+	/* SPS / PPS: Baseline */
+	p->profile = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE;
+	p->crop.width = w;
+	p->crop.height = h;
+	p->fps_num = 30;
+	p->fps_den = 1;
+	s->width = w;
+	s->height = h;
+	s->wmb = w / 16;
+	s->hmb = h / 16;
+	s->n_slices = 1;
+	s->params = p;
+	ret = avc_headers(s, p, init + H8_SPS, init + H8_PPS, 0x100);
+	if (ret) {
+		dev_err(hw->dev, "IDR test: headers %d\n", ret);
+		goto out;
+	}
+	put_unaligned_le32(0x5ac, init + H8_SPS);
+	put_unaligned_le32(0x184, init + H8_PPS);
+	ret = ave_cmd_sync(hw, init, H8_INIT_SIZE, H8_ANS_INIT, 2000);
+	dev_info(hw->dev, "IDR test: INIT %d\n", ret);
+	if (ret)
+		goto out;
+
+	/* ENCODE: the A10's slice-header writer, its struct 4 bytes lower */
+	h8_cmd_header(enc + 4, H8_CMD_ENCODE, 0, 0, 0);
+	ret = avc_slice_header(s, enc, AVE_PIC_IDR, q, 0);
+	if (ret)
+		goto out;
+	put_unaligned_le32(0x680, enc + 4 + H8_SH);
+	put_unaligned_le32(1, enc + 4 + H8_SH + 0x04);
+	put_unaligned_le32(0, enc + 4 + H8_SH + 0x574);
+	pm = enc + 4 + H8_PM;
+	put_unaligned_le32(0x810, pm);
+	put_unaligned_le32(-1, pm + 0xa0);
+	avc_qp_tables(pm + 0xa8);
+	put_unaligned_le32(0xffff, pm + 0x748);
+	put_unaligned_le32(100, pm + 0x754);
+	put_unaligned_le32(ave_iova(hw, recon[1].rel), pm + 0x76c);
+	put_unaligned_le32(ave_iova(hw, recon[1].rel) + w * h, pm + 0x770);
+	put_unaligned_le32(ave_iova(hw, col[1].rel), pm + 0x774);
+	put_unaligned_le32(ave_iova(hw, recon[0].rel), pm + 0x790);
+	put_unaligned_le32(ave_iova(hw, recon[0].rel) + w * h, pm + 0x794);
+	put_unaligned_le32(ave_iova(hw, col[0].rel), pm + 0x798);
+	put_unaligned_le32(ave_iova(hw, src.rel), pm + 0x79c);
+	put_unaligned_le32(w, pm + 0x7a0);
+	put_unaligned_le32(ave_iova(hw, src.rel) + w * h, pm + 0x7a4);
+	put_unaligned_le32(w, pm + 0x7a8);
+	for (i = 0; i < 3; i++)
+		put_unaligned_le32(ave_iova(hw, nbr[i].rel), pm + 0x7b4 + 4 * i);
+	for (i = 0; i < 8; i++)
+		put_unaligned_le32(ave_iova(hw, cavlc[i].rel), pm + 0x7c0 + 4 * i);
+	put_unaligned_le32(ave_iova(hw, coded.rel), pm + 0x7e4);
+	put_unaligned_le32(ave_iova(hw, cdh.rel), pm + 0x7e8);
+	put_unaligned_le32(3, pm + 0x7f4);
+	wmb();
+	ret = ave_cmd_sync(hw, enc + 4, H8_ENCODE_SIZE, H8_ANS_ENCODE, 2000);
+	dev_info(hw->dev, "IDR test: ENCODE %d\n", ret);
+	if (ret)
+		goto out;
+	dma_rmb();
+	for (i = 0; i < 32; i++) {
+		u32 bytes = get_unaligned_le32(cdh.va + 0xb8 + 8 * i);
+
+		if (!bytes)
+			break;
+		pad = *(u8 *)(cdh.va + 0xbc + 8 * i);
+		dev_info(hw->dev, "IDR test: slice %u: %u bytes, %u to drop\n", i, bytes, pad);
+		n += bytes;
+	}
+	dev_info(hw->dev, "IDR test: type %u frame %u, %u bytes; I MBs %u, SPS/PPS bits %u\n",
+		 get_unaligned_le32(cdh.va + 0x4c), get_unaligned_le32(cdh.va + 0x48), n,
+		 get_unaligned_le32(cdh.va + 0x00), get_unaligned_le32(cdh.va + 0x40));
+	print_hex_dump(KERN_INFO, "avehdr ", DUMP_PREFIX_NONE, 32, 1, s->headers,
+		       s->headers_len, false);
+	print_hex_dump(KERN_INFO, "aveidr ", DUMP_PREFIX_NONE, 32, 1, coded.va,
+		       min_t(u32, n ? n : 256, 0x2000), false);
+out:
+	kfree(enc);
+	kfree(init);
+	kfree(s);
+	kfree(p);
+	/* the buffers go with the window at the end of the boot check */
+}
+
 /*
  * Boot the firmware once, let it log, and stop it again: how far an encoder
  * whose INIT and ENCODE are not written yet (ave_variant.encode) gets.
@@ -3695,7 +3925,7 @@ int ave_hw_boot_check(struct ave_dev *ave)
 	int ret;
 
 	mutex_lock(&hw->lock);
-	ret = ave_boot(hw, MAX_STREAMS * session_cpu_size());
+	ret = ave_boot(hw, SZ_32M);
 	if (!ret) {
 		msleep(500);
 		ave_service(hw);
@@ -3713,6 +3943,8 @@ int ave_hw_boot_check(struct ave_dev *ave)
 			put_unaligned_le32(0x418937, cfg + 0x1c);
 			r = ave_cmd_sync(hw, cfg, sizeof(cfg), H8_ANS_CONFIG, 2000);
 			dev_info(hw->dev, "CONFIG: %d\n", r);
+			if (!r)
+				h8_idr_test(hw);
 			h8_cmd_header(stop, H8_CMD_STOP, 0, H8_PLANE_STOP, 0x7fffffff);
 			r = ave_cmd_sync(hw, stop, sizeof(stop), H8_ANS_STOP, 2000);
 			dev_info(hw->dev, "STOP: %d\n", r);
