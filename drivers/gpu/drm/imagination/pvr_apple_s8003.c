@@ -2944,10 +2944,25 @@ out:
  * target, at most the shared pool. Only the firmware's feedback grows a pool
  * past it, as Apple's kext starts every pool small and grows it from there.
  */
+/*
+ * This firmware has not been seen to ask for a mid-scene grow, so a scene
+ * whose parameter data outgrows its pool stalls the TA without a fault: a
+ * 1200x1200 grid (~2.9 M triangles) needs 33..48 MiB. a9_pm_blocks gives
+ * every scene at least that many blocks (two sets per VM), trading memory
+ * for such scenes until the grow request is understood.
+ */
+static uint a9_pm_blocks;
+module_param(a9_pm_blocks, uint, 0644);
+MODULE_PARM_DESC(a9_pm_blocks,
+		 "A9: minimum PM pool per scene in 128 KiB blocks (0 = automatic, up to 512 = 64 MiB)");
+
 static u32 s8003_pm_blocks_first(const struct pvr_hwrt_dataset *hwrt, const struct s8003_rt *rt)
 {
-	return min_t(u32, max(DIV_ROUND_UP(hwrt->free_lists[0]->initial_num_pages, 32),
-			      DIV_ROUND_UP(50 + rt->tiles, 32)), S8003_PM_BLOCKS_SHARED);
+	u32 floor = min(READ_ONCE(a9_pm_blocks), S8003_PM_BLOCKS_CAP);
+
+	return max(floor, min_t(u32, max(DIV_ROUND_UP(hwrt->free_lists[0]->initial_num_pages, 32),
+					 DIV_ROUND_UP(50 + rt->tiles, 32)),
+				S8003_PM_BLOCKS_SHARED));
 }
 
 static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
@@ -3027,9 +3042,12 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 				pm->shared = true;
 				pm->built = 0;
 			}
-			s8003_pm_mark_ready(s, pm);
-			mutex_unlock(&apple->submit_lock);
-			continue;
+			if (blocks <= S8003_PM_BLOCKS_SHARED) {
+				s8003_pm_mark_ready(s, pm);
+				mutex_unlock(&apple->submit_lock);
+				continue;
+			}
+			/* A first scene larger than the shared pool gets its own now */
 		}
 		need_pool = max(pm->blocks, pm->next_blocks) < blocks;
 		if (!need_pool)
