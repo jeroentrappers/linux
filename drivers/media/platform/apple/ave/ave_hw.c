@@ -31,6 +31,8 @@
 #include <linux/bitmap.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/vmalloc.h>
+#include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -3717,9 +3719,29 @@ static int h8_get(struct ave_hw *hw, struct ave_heap *h, struct h8_buf *b, u32 s
 	return 0;
 }
 
+static uint test_w = 192, test_h = 96, test_n = 8;
+/* the test's stream, Annex B, in debugfs apple-ave-test.h264 */
+static struct debugfs_blob_wrapper test_blob;
+static struct dentry *test_file;
+#define TEST_STREAM_MAX		SZ_16M
+
+static void test_put(const void *data, u32 len)
+{
+	if (!test_blob.data || test_blob.size + len > TEST_STREAM_MAX)
+		return;
+	memcpy(test_blob.data + test_blob.size, data, len);
+	test_blob.size += len;
+}
+module_param(test_w, uint, 0644);
+module_param(test_h, uint, 0644);
+module_param(test_n, uint, 0644);
+
 static void h8_idr_test(struct ave_hw *hw)
 {
-	const u32 w = 192, h = 96, q = 26;
+	const u32 w = ALIGN(clamp(test_w, 192u, 1920u), 16), h = ALIGN(clamp(test_h, 96u, 1088u), 16);
+	const u32 q = 26, frames = clamp(test_n, 1u, 300u), coded_size = ALIGN(max(w * h * 3 / 2, 0x70800u), SZ_4K);
+	const bool big = w * h > 414720;	/* above level 3.0 */
+	u64 t_enc = 0, t_max = 0;
 	static const u16 round[][8] = {
 		{ 682, 682, 682, 682, 682, 682, 682, 682 },
 		{ 342, 342, 682, 682, 342, 342, 682, 682 },
@@ -3742,11 +3764,13 @@ static void h8_idr_test(struct ave_hw *hw)
 	for (i = 0; i < 2 && !ret; i++)
 		ret = h8_get(hw, &hw->area, &recon[i], w * h * 3 / 2) ?:
 		      h8_get(hw, &hw->area, &col[i], (w * h / 2) & ~0x7f);
-	for (i = 0; i < 3 && !ret; i++)
-		ret = h8_get(hw, &hw->area, &nbr[i], 0x4000);
+	/* iOS's neighbour buffers: info, pixels, data */
+	ret = ret ?: h8_get(hw, &hw->area, &nbr[0], max(0x4000u, (w * 16) & ~0xffu)) ?:
+		     h8_get(hw, &hw->area, &nbr[1], max(0x4000u, (w * 64) & ~0x3ffu)) ?:
+		     h8_get(hw, &hw->area, &nbr[2], max(0x4000u, (w >> 4) * 0x38));
 	for (i = 0; i < 8 && !ret; i++)
 		ret = h8_get(hw, &hw->area, &cavlc[i], 0x180000);
-	ret = ret ?: h8_get(hw, &hw->area, &coded, 0x74000) ?:
+	ret = ret ?: h8_get(hw, &hw->area, &coded, ALIGN(coded_size, SZ_16K)) ?:
 		     h8_get(hw, &hw->area, &cdh, 0x1000) ?:
 		     h8_get(hw, &hw->area, &sps, 0x1000) ?:
 		     h8_get(hw, &hw->area, &src, w * h * 3 / 2) ?:
@@ -3755,7 +3779,7 @@ static void h8_idr_test(struct ave_hw *hw)
 		dev_err(hw->dev, "IDR test: no buffers\n");
 		goto out;
 	}
-	coded.size = 0x71000;	/* iOS: page-aligned max(w*h*3/2, 0x70800) */
+	coded.size = coded_size;	/* iOS: page-aligned max(w*h*3/2, 0x70800) */
 	/* a source: a gradient, grey chroma */
 	for (i = 0; i < w * h; i++)
 		((u8 *)src.va)[i] = (i % w) + (i / w);
@@ -3772,9 +3796,9 @@ static void h8_idr_test(struct ave_hw *hw)
 	put_unaligned_le32(w, vp + 0x00);
 	put_unaligned_le32(h, vp + 0x04);
 	put_unaligned_le32(0xf, vp + 0x08);
-	put_unaligned_le32(1023, vp + 0x10);
-	put_unaligned_le32(64, vp + 0x14);
-	put_unaligned_le32(576, vp + 0x18);
+	put_unaligned_le32(big ? 2047 : 1023, vp + 0x10);
+	put_unaligned_le32(big ? 16 : 64, vp + 0x14);
+	put_unaligned_le32(big ? 0 : 576, vp + 0x18);
 	for (i = 0; i < 2; i++) {
 		put_unaligned_le32(ave_iova(hw, recon[i].rel), vp + 0x24 + 8 * i);
 		put_unaligned_le32(recon[i].size, vp + 0xac + 8 * i);
@@ -3847,6 +3871,12 @@ static void h8_idr_test(struct ave_hw *hw)
 		dev_err(hw->dev, "IDR test: headers %d\n", ret);
 		goto out;
 	}
+	if (!test_blob.data)
+		test_blob.data = vmalloc(TEST_STREAM_MAX);
+	test_blob.size = 0;
+	if (test_blob.data && !test_file)
+		test_file = debugfs_create_blob("apple-ave-test.h264", 0400, NULL, &test_blob);
+	test_put(s->headers, s->headers_len);
 	put_unaligned_le32(0x5ac, init + H8_SPS);
 	put_unaligned_le32(0x184, init + H8_PPS);
 	ret = ave_cmd_sync(hw, init, H8_INIT_SIZE, H8_ANS_INIT, 2000);
@@ -3855,9 +3885,10 @@ static void h8_idr_test(struct ave_hw *hw)
 		goto out;
 
 	/* ENCODE: an IDR, then P pictures; the gradient moves 3 pixels a picture */
-	for (k = 0; k < 8; k++) {
+	for (k = 0; k < frames; k++) {
 		u32 cur = k % 2, ref = (k + 1) % 2, bytes;
 		bool idr = !k;
+		u64 t0;
 
 		for (i = 0; i < w * h; i++)
 			((u8 *)src.va)[i] = (i % w) + (i / w) + 3 * k;
@@ -3865,7 +3896,7 @@ static void h8_idr_test(struct ave_hw *hw)
 		memset(enc, 0, H8_ENCODE_SIZE + 4);
 		h8_cmd_header(enc + 4, H8_CMD_ENCODE, 0, 0, 0);
 		/* the A10's slice-header writer, its struct 4 bytes lower */
-		s->frame_num = k;
+		s->frame_num = k % 16;
 		ret = avc_slice_header(s, enc, idr ? AVE_PIC_IDR : AVE_PIC_P, q, 2 * k);
 		if (ret)
 			goto out;
@@ -3898,7 +3929,11 @@ static void h8_idr_test(struct ave_hw *hw)
 		put_unaligned_le32(k, pm + 0x7f0);
 		put_unaligned_le32(idr ? 3 : 1, pm + 0x7f4);
 		wmb();
+		t0 = ktime_get_ns();
 		ret = ave_cmd_sync(hw, enc + 4, H8_ENCODE_SIZE, H8_ANS_ENCODE, 2000);
+		t0 = ktime_get_ns() - t0;
+		t_enc += t0;
+		t_max = max(t_max, t0);
 		if (ret) {
 			dev_info(hw->dev, "IDR test: picture %u ENCODE %d\n", k, ret);
 			goto out;
@@ -3906,18 +3941,17 @@ static void h8_idr_test(struct ave_hw *hw)
 		dma_rmb();
 		bytes = get_unaligned_le32(cdh.va + 0xb8);
 		pad = *(u8 *)(cdh.va + 0xbc);
+		if (k < 8 || k == frames - 1)
 		dev_info(hw->dev, "IDR test: picture %u type %u: %u bytes (%u to drop), I %u P %u skip %u MBs\n",
 			 k, get_unaligned_le32(cdh.va + 0x4c), bytes, pad,
 			 get_unaligned_le32(cdh.va + 0x00), get_unaligned_le32(cdh.va + 0x04),
 			 get_unaligned_le32(cdh.va + 0x0c));
-		if (!k)
-			print_hex_dump(KERN_INFO, "avehdr ", DUMP_PREFIX_NONE, 32, 1, s->headers,
-				       s->headers_len, false);
-		print_hex_dump(KERN_INFO, "aveidr ", DUMP_PREFIX_NONE, 32, 1, coded.va,
-			       min_t(u32, bytes - pad, 0x2000), false);
+		if (bytes - pad <= coded.size)
+			test_put(coded.va, bytes - pad);
 		n += bytes - pad;
 	}
-	dev_info(hw->dev, "IDR test: 8 pictures, %u bytes\n", n);
+	dev_info(hw->dev, "IDR test: %ux%u, %u pictures, %u bytes; ENCODE %llu us average, %llu us max\n",
+		 w, h, frames, n, div_u64(t_enc, frames * 1000), div_u64(t_max, 1000));
 out:
 	kfree(enc);
 	kfree(init);
@@ -3936,7 +3970,7 @@ int ave_hw_boot_check(struct ave_dev *ave)
 	int ret;
 
 	mutex_lock(&hw->lock);
-	ret = ave_boot(hw, SZ_32M);
+	ret = ave_boot(hw, SZ_64M);
 	if (!ret) {
 		msleep(500);
 		ave_service(hw);
@@ -3990,6 +4024,11 @@ void ave_hw_suspend(struct ave_dev *ave)
 void ave_hw_remove(struct ave_dev *ave)
 {
 	struct ave_hw *hw = ave->hw;
+
+	debugfs_remove(test_file);
+	test_file = NULL;
+	vfree(test_blob.data);
+	test_blob.data = NULL;
 
 	cancel_delayed_work_sync(&hw->off_work);
 	cancel_work_sync(&hw->enc_work);
