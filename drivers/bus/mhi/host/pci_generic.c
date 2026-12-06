@@ -1000,10 +1000,12 @@ static const struct mhi_pci_dev_info mhi_apple_mav13_info = {
 	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
 	.dma_data_width = 32,
 	/*
-	 * mhi_net keeps every IP_HW0 downlink element (1024) filled: 8 KiB each
-	 * is 8 MiB, which leaves room in the 16 MiB window for the other rings.
+	 * mhi_net keeps every IP_HW0 downlink element (1024) filled, and each
+	 * buffer can span one DART page more than its size. 2 KiB buffers take
+	 * at most 4 MiB of the 16 MiB window, leaving room for the QMI, DIAG
+	 * and DUN buffers; larger packets arrive as chained overflow buffers.
 	 */
-	.mru_default = SZ_8K,
+	.mru_default = SZ_2K,
 	/* SBL stays in READY with the full 4 GiB window; iOS gives it 16 MiB */
 	.mhi_window = SZ_16M,
 	.sideband_wake = false,
