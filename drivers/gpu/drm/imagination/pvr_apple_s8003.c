@@ -2848,6 +2848,10 @@ static bool pvr_apple_s8003_vm_evictable(struct pvr_apple *apple,
 	return true;
 }
 
+/* the A9 PM pool floors, below s8003_pm_blocks_first() */
+static uint a9_pm_blocks;
+static u32 s8003_pm_stall_floor;
+
 static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
@@ -2864,10 +2868,12 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   READ_ONCE(s->gpu_jobs[0]), READ_ONCE(s->gpu_jobs[1]),
 		   READ_ONCE(s->gpu_zero[0]), READ_ONCE(s->gpu_zero[1]));
 	mutex_lock(&apple->submit_lock);
-	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks, up to %u) guard_waits %lld\n",
+	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks, up to %u) guard_waits %lld floor %u (a9_pm_blocks %u, stall %u)\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
 		   S8003_PM_BLOCKS_SHARED, S8003_PM_BLOCKS_CAP,
-		   atomic64_read(&s->pm_guard_waits));
+		   atomic64_read(&s->pm_guard_waits),
+		   min(max(READ_ONCE(a9_pm_blocks), READ_ONCE(s8003_pm_stall_floor)), S8003_PM_BLOCKS_CAP),
+		   READ_ONCE(a9_pm_blocks), READ_ONCE(s8003_pm_stall_floor));
 	xa_for_each(&s->vms, index, vm) {
 		for (i = 0; i < ARRAY_SIZE(vm->pm); i++) {
 			struct s8003_pm *pm = &vm->pm[i];
@@ -2950,7 +2956,16 @@ out:
  * 1200x1200 grid (~2.9 M triangles) needs 33..48 MiB. a9_pm_blocks gives
  * every scene at least that many blocks (two sets per VM), trading memory
  * for such scenes until the grow request is understood.
+ *
+ * Without it, a stall teaches the floor: the firmware keeps a scene's page
+ * high-water mark at control +0x13c and parks the TA a reserve of some 52
+ * pages short of the pool's end, so a timed-out geometry job whose set got
+ * that far ran out of pool. Later scenes then start at three times that
+ * pool (128 blocks to 384, enough for the 1200x1200 grid; at most the cap).
+ * The scene that stalled is lost, as before.
  */
+static u32 s8003_pm_stall_floor;
+#define S8003_PM_STALL_RESERVE		64	/* pages short of the end that count as out of pool */
 static uint a9_pm_blocks;
 module_param(a9_pm_blocks, uint, 0644);
 MODULE_PARM_DESC(a9_pm_blocks,
@@ -2958,7 +2973,8 @@ MODULE_PARM_DESC(a9_pm_blocks,
 
 static u32 s8003_pm_blocks_first(const struct pvr_hwrt_dataset *hwrt, const struct s8003_rt *rt)
 {
-	u32 floor = min(READ_ONCE(a9_pm_blocks), S8003_PM_BLOCKS_CAP);
+	u32 floor = min(max(READ_ONCE(a9_pm_blocks), READ_ONCE(s8003_pm_stall_floor)),
+			S8003_PM_BLOCKS_CAP);
 
 	return max(floor, min_t(u32, max(DIV_ROUND_UP(hwrt->free_lists[0]->initial_num_pages, 32),
 					 DIV_ROUND_UP(50 + rt->tiles, 32)),
@@ -3407,6 +3423,21 @@ static void s8003_report_hang(struct pvr_apple *apple)
 		s->failed ? "rings unreadable" : READ_ONCE(apple->fault) ? "posted a fault" : "posted no fault",
 		get32(dc + S8003_RING_CONSUMER),
 		get32(dc + S8003_RING_PRODUCER), readl(apple->fender + FENDER_POWER_STATE));
+	if (s->failed)
+		return;
+	for (engine = 0; engine < S8003_PM_SETS; engine++) {
+		const u8 *control = s->pmsets.map + engine * S8003_PM_SET_SIZE;
+		u32 blocks = READ_ONCE(s->set_blocks[engine]), high = get32(control + 0x13c);
+		u32 floor = min(3 * blocks, S8003_PM_BLOCKS_CAP);
+
+		if (!blocks || high + S8003_PM_STALL_RESERVE < blocks * 32 ||
+		    floor <= READ_ONCE(s8003_pm_stall_floor))
+			continue;
+		WRITE_ONCE(s8003_pm_stall_floor, floor);
+		dev_warn(apple_dev(apple),
+			 "hang: PM set %d ran out of its %u-block pool (%u of %u pages): later scenes start at %u blocks\n",
+			 engine, blocks, high, blocks * 32, floor);
+	}
 }
 
 /*
