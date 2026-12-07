@@ -18,6 +18,10 @@ description: |
   The sensor specifier is the channel: 0 to 2 select SOC0 to SOC2, 3 to 5
   select TCC0 to TCC2.
 
+  Two SoCHOT blocks throttle the SoC in hardware when it overheats:
+  "sochot,s5l8955x" sochot0 in the power manager, with its own registers
+  and interrupt, and sochot1 in the CPU complex, inside the TCC registers.
+
 allOf:
   - $ref: thermal-sensor.yaml#
 
@@ -26,14 +30,26 @@ properties:
     const: apple,s8003-thermal
 
   reg:
+    minItems: 2
     items:
       - description: SOC sensor registers
-      - description: TCC sensor registers
+      - description: TCC sensor and CPU complex SoCHOT registers
+      - description: power manager SoCHOT registers
 
   reg-names:
+    minItems: 2
     items:
       - const: soc
       - const: tcc
+      - const: sochot
+
+  interrupts:
+    items:
+      - description: power manager SoCHOT asserted
+
+  interrupt-names:
+    items:
+      - const: sochot
 
   '#thermal-sensor-cells':
     const: 1
@@ -44,10 +60,16 @@ required:
   - reg-names
   - '#thermal-sensor-cells'
 
+dependencies:
+  interrupts: [ interrupt-names ]
+
 unevaluatedProperties: false
 
 examples:
   - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
     soc {
         #address-cells = <2>;
         #size-cells = <2>;
@@ -55,8 +77,11 @@ examples:
         thermal-sensor@20e0c0000 {
             compatible = "apple,s8003-thermal";
             reg = <0x2 0x0e0c0000 0x0 0x1000>,
-                  <0x2 0x02230000 0x0 0x1000>;
-            reg-names = "soc", "tcc";
+                  <0x2 0x02230000 0x0 0x1000>,
+                  <0x2 0x0e0c4000 0x0 0x1000>;
+            reg-names = "soc", "tcc", "sochot";
+            interrupts = <AIC_IRQ 31 IRQ_TYPE_LEVEL_HIGH>;
+            interrupt-names = "sochot";
             #thermal-sensor-cells = <1>;
         };
     };
