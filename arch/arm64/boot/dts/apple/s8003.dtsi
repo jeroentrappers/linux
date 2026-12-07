@@ -70,12 +70,20 @@
 };
 
 &{/soc} {
-	/* ADT tempsensor,s8000 (AppleT700XTempSensor): SOC and TCC blocks */
+	/*
+	 * ADT tempsensor,s8000 (AppleT700XTempSensor): SOC and TCC blocks.
+	 * ADT sochot0/1 (sochot,s5l8955x, AppleSocHot): sochot0 at 0xe0c4000
+	 * with AIC 31, sochot1 inside the TCC block.
+	 */
 	s8003_thermal: thermal-sensor@20e0c0000 {
 		compatible = "apple,s8003-thermal";
 		reg = <0x2 0x0e0c0000 0x0 0x1000>,
-		      <0x2 0x02230000 0x0 0x1000>;
-		reg-names = "soc", "tcc";
+		      <0x2 0x02230000 0x0 0x1000>,
+		      <0x2 0x0e0c4000 0x0 0x1000>;
+		reg-names = "soc", "tcc", "sochot";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 31 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "sochot";
 		#thermal-sensor-cells = <1>;
 	};
 
