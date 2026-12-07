@@ -14,15 +14,28 @@
  * result word (BK: bit 31 valid, signed Q6 degrees Celsius in the low bits)
  * and the sample count, and starts the next interval, as iOS's timer
  * callback does.
+ *
+ * Two SoCHOT blocks back the sensors up in hardware: sochot0 in the PMGR
+ * ("PMGR sochot", its own page) and sochot1 in the CPU complex ("ACC
+ * sochot", in the TCC page). iOS's AppleSocHot (AppleSocHot::start at
+ * 0xfffffff005c87c44, its interrupt handler at 0xfffffff005c88cdc in the
+ * N71m 15.8.8 kernelcache) programs their trip temperatures and assert
+ * counts and panics when sochot0 interrupts. This driver only reads them:
+ * the SoCHOT and alarm registers are shown in debugfs, and the sochot0
+ * interrupt is logged and, if asked for, starts an emergency shutdown.
  */
 
 #include <linux/bits.h>
+#include <linux/debugfs.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
+#include <linux/seq_file.h>
 #include <linux/thermal.h>
 
 #include "thermal_hwmon.h"
@@ -36,9 +49,15 @@
 
 enum s8003_page {
 	S8003_PAGE_SOC,		/* PMGR sensors */
-	S8003_PAGE_TCC,		/* ACC sensors */
+	S8003_PAGE_TCC,		/* ACC sensors and sochot1 */
+	S8003_PAGE_SOCHOT,	/* PMGR sochot0, optional */
 	S8003_PAGES,
 };
+
+static bool sochot_shutdown;
+module_param(sochot_shutdown, bool, 0644);
+MODULE_PARM_DESC(sochot_shutdown,
+		 "Start an emergency shutdown when the PMGR SoCHOT interrupts");
 
 /**
  * struct s8003_sensor_desc - one sensor channel
@@ -69,6 +88,56 @@ static const struct s8003_sensor_desc s8003_sensors[] = {
 	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15 },
 };
 
+/**
+ * struct s8003_alarm_desc - status and alarm registers of a sensor channel
+ * @page: register page
+ * @ctl: CTL0 (read through its set alias)
+ * @status: status; bits 24 and 25 latch alarm 0 and 1 (write one to clear)
+ * @alarm: alarm thresholds, whole degrees Celsius (127 disables)
+ *
+ * The offsets are the ADT sensor-offset-* values. Only read.
+ */
+struct s8003_alarm_desc {
+	enum s8003_page page;
+	u16 ctl;
+	u16 status;
+	u16 alarm[4];
+};
+
+static const struct s8003_alarm_desc s8003_alarms[] = {
+	{ S8003_PAGE_SOC, 0x000, 0x010, { 0x034, 0x038, 0x03c, 0x040 } },
+	{ S8003_PAGE_SOC, 0x100, 0x110, { 0x134, 0x138, 0x13c, 0x140 } },
+	{ S8003_PAGE_SOC, 0x200, 0x210, { 0x234, 0x238, 0x23c, 0x240 } },
+	{ S8003_PAGE_TCC, 0x000, 0x400, { 0x410, 0x418, 0x420, 0x428 } },
+	{ S8003_PAGE_TCC, 0x040, 0x430, { 0x440, 0x448, 0x450, 0x458 } },
+	{ S8003_PAGE_TCC, 0x200, 0x460, { 0x470, 0x478, 0x480, 0x488 } },
+};
+
+/**
+ * struct s8003_sochot_desc - one SoCHOT block, from the ADT sochot0/1 nodes
+ * @name: ADT location-name
+ * @page: register page
+ * @ctl: sochot_ctl (iOS ORs in failsafe_ctrl, its interrupt handler bit 24)
+ * @trip: trip_temp_0/1, whole degrees Celsius; 0 if the ADT has none
+ * @assert_count: assert_count_0/1
+ * @deassert_count: deassert_count_0/1
+ */
+struct s8003_sochot_desc {
+	const char *name;
+	enum s8003_page page;
+	u16 ctl;
+	u16 trip[2];
+	u16 assert_count[2];
+	u16 deassert_count[2];
+};
+
+static const struct s8003_sochot_desc s8003_sochots[] = {
+	{ "pmgr", S8003_PAGE_SOCHOT, 0x00, { 0, 0 }, { 0x20, 0x28 },
+	  { 0x24, 0x2c } },
+	{ "acc", S8003_PAGE_TCC, 0x80, { 0x90, 0x98 }, { 0xa0, 0xa8 },
+	  { 0xb0, 0xb8 } },
+};
+
 struct s8003_thermal;
 
 struct s8003_sensor {
@@ -81,6 +150,7 @@ struct s8003_sensor {
 };
 
 struct s8003_thermal {
+	struct device *dev;
 	void __iomem *page[S8003_PAGES];
 	struct s8003_sensor sensor[ARRAY_SIZE(s8003_sensors)];
 };
@@ -139,6 +209,119 @@ static const struct thermal_zone_device_ops s8003_thermal_ops = {
 	.get_temp = s8003_get_temp,
 };
 
+static void s8003_show_sochot(struct seq_file *m, struct s8003_thermal *priv,
+			      const struct s8003_sochot_desc *d)
+{
+	void __iomem *base = priv->page[d->page];
+	unsigned int i;
+
+	if (!base) {
+		seq_printf(m, "sochot-%s: not mapped\n", d->name);
+		return;
+	}
+
+	seq_printf(m, "sochot-%s: ctl %08x", d->name, readl(base + d->ctl));
+	for (i = 0; i < 2; i++) {
+		if (d->trip[i])
+			seq_printf(m, " trip%u %08x", i,
+				   readl(base + d->trip[i]));
+		seq_printf(m, " assert%u %08x deassert%u %08x", i,
+			   readl(base + d->assert_count[i]), i,
+			   readl(base + d->deassert_count[i]));
+	}
+	seq_putc(m, '\n');
+}
+
+static int s8003_regs_show(struct seq_file *m, void *data)
+{
+	static const char * const names[] = {
+		"soc0", "soc1", "soc2", "tcc0", "tcc1", "tcc2",
+	};
+	struct s8003_thermal *priv = m->private;
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(s8003_alarms); i++) {
+		const struct s8003_alarm_desc *d = &s8003_alarms[i];
+		void __iomem *base = priv->page[d->page];
+
+		seq_printf(m, "%s: ctl0 %08x status %08x alarm", names[i],
+			   readl(base + d->ctl), readl(base + d->status));
+		for (j = 0; j < ARRAY_SIZE(d->alarm); j++)
+			seq_printf(m, " %u", readl(base + d->alarm[j]));
+		seq_putc(m, '\n');
+	}
+
+	for (i = 0; i < ARRAY_SIZE(s8003_sochots); i++)
+		s8003_show_sochot(m, priv, &s8003_sochots[i]);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(s8003_regs);
+
+static void s8003_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+static void s8003_debugfs_init(struct s8003_thermal *priv)
+{
+	struct dentry *dir;
+
+	dir = debugfs_create_dir(dev_name(priv->dev), NULL);
+	debugfs_create_file("regs", 0400, dir, priv, &s8003_regs_fops);
+	if (devm_add_action_or_reset(priv->dev, s8003_debugfs_remove, dir))
+		dev_warn(priv->dev, "failed to register debugfs cleanup\n");
+}
+
+/*
+ * The PMGR SoCHOT has asserted: the hardware is already mitigating, and
+ * iOS panics here. The interrupt is not acknowledged (that needs a write
+ * to sochot_ctl), so it is disabled after the first report.
+ */
+static irqreturn_t s8003_sochot_irq(int irq, void *data)
+{
+	struct s8003_thermal *priv = data;
+	const struct s8003_sochot_desc *d = &s8003_sochots[0];
+
+	disable_irq_nosync(irq);
+	dev_crit(priv->dev, "PMGR SoCHOT asserted (ctl %08x, acc ctl %08x)\n",
+		 readl(priv->page[d->page] + d->ctl),
+		 readl(priv->page[S8003_PAGE_TCC] + s8003_sochots[1].ctl));
+	if (sochot_shutdown)
+		hw_protection_trigger("SoC hot", 5000);
+
+	return IRQ_HANDLED;
+}
+
+static int s8003_sochot_init(struct platform_device *pdev,
+			     struct s8003_thermal *priv)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *res;
+	int irq, ret;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sochot");
+	if (!res)
+		return 0;
+
+	priv->page[S8003_PAGE_SOCHOT] = devm_ioremap_resource(dev, res);
+	if (IS_ERR(priv->page[S8003_PAGE_SOCHOT]))
+		return PTR_ERR(priv->page[S8003_PAGE_SOCHOT]);
+
+	irq = platform_get_irq_byname_optional(pdev, "sochot");
+	if (irq == -ENXIO)
+		return 0;
+	if (irq < 0)
+		return irq;
+
+	ret = devm_request_irq(dev, irq, s8003_sochot_irq, 0, "s8003-sochot",
+			       priv);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to request SoCHOT IRQ\n");
+
+	return 0;
+}
+
 static int s8003_thermal_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -149,6 +332,7 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+	priv->dev = dev;
 
 	priv->page[S8003_PAGE_SOC] = devm_platform_ioremap_resource_byname(pdev, "soc");
 	if (IS_ERR(priv->page[S8003_PAGE_SOC]))
@@ -188,6 +372,12 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 			dev_warn(dev, "failed to add hwmon for sensor %u: %d\n",
 				 i, ret);
 	}
+
+	ret = s8003_sochot_init(pdev, priv);
+	if (ret)
+		return ret;
+
+	s8003_debugfs_init(priv);
 
 	return 0;
 }
