@@ -85,6 +85,18 @@ config APPLE_MESA
 
 	  Say 'y' or 'm' here if you have an iPhone 8 Plus.
 
+config APPLE_SEP_A9_PROBE
+	tristate "Apple A9 Secure Enclave mailbox probe (debug)"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on 64BIT
+	help
+	  A bring-up aid for the A9's Secure Enclave. Loading it reports the
+	  state of the SEP mailbox; the op parameter sends one ping or status
+	  request to the SEP boot ROM and logs the reply. It never boots the
+	  SEP and sends nothing else.
+
+	  Say 'n' unless you are bringing up the SEP on an A9 iPhone or iPad.
+
 config APPLE_MCC_T8020
 	bool "Apple A12 memory controller system level cache"
 	depends on ARCH_APPLE || COMPILE_TEST
