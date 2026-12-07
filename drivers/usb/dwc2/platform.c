@@ -11,6 +11,7 @@
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
 #include <linux/of.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
@@ -586,6 +587,14 @@ static int dwc2_driver_probe(struct platform_device *dev)
 	if (hsotg->need_phy_for_wake)
 		device_set_wakeup_capable(&dev->dev, true);
 
+	/*
+	 * A session kept over suspend-to-idle can wake the system when the
+	 * host talks to the device. Off by default: the host sends traffic of
+	 * its own (neighbour discovery and the like) and would keep waking it.
+	 */
+	if (hsotg->params.s2idle_keep_session)
+		device_set_wakeup_capable(&dev->dev, true);
+
 	hsotg->reset_phy_on_wake =
 		of_property_read_bool(dev->dev.of_node,
 				      "snps,reset-phy-on-wake");
@@ -653,7 +662,9 @@ error:
  * controller and its PHY stay powered and the device stays connected, so the
  * host keeps the device configured and keeps its current grant. The
  * controller's interrupt is off while the system sleeps: the host sees NAKs,
- * and what it sent is handled on resume. Putting the controller and its PHY
+ * and what it sent is handled on resume. If wakeup is enabled for the
+ * controller, its interrupt is armed instead, and whatever the host sends
+ * wakes the system. Putting the controller and its PHY
  * on the wakeup path keeps their power domains on, for domains that stay on
  * for it (GENPD_FLAG_ACTIVE_WAKEUP).
  */
@@ -669,6 +680,8 @@ static bool dwc2_keep_session_for_s2idle(struct dwc2_hsotg *dwc2)
 	if (dwc2->phy && dwc2->phy->dev.parent)
 		device_set_awake_path(dwc2->phy->dev.parent);
 	dwc2->session_kept_for_s2idle = 1;
+	if (device_may_wakeup(dwc2->dev) && !enable_irq_wake(dwc2->irq))
+		dwc2->wake_irq_armed = 1;
 	dev_info(dwc2->dev, "keeping the USB session over sleep (L%d)\n",
 		 dwc2->lx_state);
 	return true;
@@ -687,6 +700,10 @@ static int dwc2_resume_kept_session(struct dwc2_hsotg *dwc2)
 	int ret;
 
 	dwc2->session_kept_for_s2idle = 0;
+	if (dwc2->wake_irq_armed) {
+		disable_irq_wake(dwc2->irq);
+		dwc2->wake_irq_armed = 0;
+	}
 	if (dwc2_readl(dwc2, GUSBCFG) & GUSBCFG_TOUTCAL_MASK)
 		return 0;
 
