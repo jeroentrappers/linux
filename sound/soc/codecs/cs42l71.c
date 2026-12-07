@@ -82,6 +82,7 @@
 #define CS42L71_REVID_BRINGUP	BIT(1)
 #define CS42L71_SOFT_RESET	0x050000
 #define CS42L71_SOFT_RESET_KEY	0xa5
+#define CS42L71_ADCS		2	/* ADC1 and ADC2: the built-in mics */
 
 struct cs42l71 {
 	struct device *dev;
@@ -100,6 +101,8 @@ struct cs42l71 {
 	unsigned int mic_vol;	/* 0..CS42L71_MIC_VOL_MAX, 0.5 dB steps from -6 dB */
 	unsigned int mic_src;	/* CS42L71_SRC_*: the Mic Source control */
 	int cap_mic;		/* capturing from: -1 headset, else built-in index */
+	u8 adc_mode[CS42L71_ADCS];	/* the ADC Mode controls, 0: Automatic */
+	u8 adc_mode_reset[CS42L71_ADCS];	/* bits 7:6 as they came out of reset */
 	struct snd_soc_jack jack;
 	struct delayed_work jack_work;
 	int jack_state;		/* -1: not read yet */
@@ -1242,6 +1245,86 @@ static int cs42l71_mic_src_put(struct snd_kcontrol *kcontrol,
 	return changed;
 }
 
+/*
+ * The built-in mics' ADC mode, iOS's per-mic selector (controls 0x190..
+ * 0x195, bdd27c): "Low Gain" sets bits 7:6 of the ADC block's first
+ * register to 1, "Low Noise" to 2. "Automatic", iOS's default, leaves
+ * the bits as the codec came out of reset. iOS takes the mics down
+ * around the write. ADC1 (0x120000) carries Mic 1 and 2, ADC2
+ * (0x130000) Mic 3 and 4; the headset mic has no such mode.
+ */
+#define CS42L71_ADC_MODE_MASK	0xc0
+#define CS42L71_ADC_MODE_SHIFT	6
+
+static const char * const cs42l71_adc_mode_texts[] = {
+	"Automatic", "Low Gain", "Low Noise",
+};
+
+static const u32 cs42l71_adc_mode_reg[CS42L71_ADCS] = { 0x120000, 0x130000 };
+
+static int cs42l71_adc_mode_apply(struct cs42l71 *cs, unsigned int adc)
+{
+	u8 val = cs->adc_mode[adc] ?
+		 cs->adc_mode[adc] << CS42L71_ADC_MODE_SHIFT : cs->adc_mode_reset[adc];
+	u8 pd = 0;
+	int ret = 0;
+
+	if (cs->cap_on && cs->cap_mic >= 0 && cs->cap_mic / 2 == adc)
+		pd = cs42l71_builtin[cs->cap_mic].pd;
+	if (pd)
+		ret = cs42l71_update8(cs, 0x010002, pd, pd);
+	if (!ret)
+		ret = cs42l71_update8(cs, cs42l71_adc_mode_reg[adc],
+				      CS42L71_ADC_MODE_MASK, val);
+	if (pd) {
+		int ret2 = cs42l71_update8(cs, 0x010002, pd, 0x00);
+
+		ret = ret ?: ret2;
+		msleep(50);	/* as at capture start */
+	}
+	return ret;
+}
+
+static int cs42l71_adc_mode_info(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_info *uinfo)
+{
+	return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(cs42l71_adc_mode_texts),
+				 cs42l71_adc_mode_texts);
+}
+
+static int cs42l71_adc_mode_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cs42l71 *cs = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.enumerated.item[0] = cs->adc_mode[kcontrol->private_value];
+	return 0;
+}
+
+static int cs42l71_adc_mode_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cs42l71 *cs = snd_soc_component_get_drvdata(c);
+	unsigned int adc = kcontrol->private_value;
+	unsigned int v = ucontrol->value.enumerated.item[0];
+	int ret;
+
+	if (v >= ARRAY_SIZE(cs42l71_adc_mode_texts))
+		return -EINVAL;
+
+	mutex_lock(&cs->lock);
+	if (v == cs->adc_mode[adc]) {
+		mutex_unlock(&cs->lock);
+		return 0;
+	}
+	cs->adc_mode[adc] = v;
+	ret = cs42l71_adc_mode_apply(cs, adc);
+	mutex_unlock(&cs->lock);
+	return ret ?: 1;
+}
+
 static const DECLARE_TLV_DB_SCALE(cs42l71_rcv_tlv, -100 * CS42L71_RCV_VOL_MAX, 100, 0);
 
 static int cs42l71_rcv_vol_info(struct snd_kcontrol *kcontrol,
@@ -1324,6 +1407,22 @@ static const struct snd_kcontrol_new cs42l71_controls[] = {
 		.get = cs42l71_mic_vol_get,
 		.put = cs42l71_mic_vol_put,
 		.tlv.p = cs42l71_mic_tlv,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Mic 1+2 ADC Mode",
+		.info = cs42l71_adc_mode_info,
+		.get = cs42l71_adc_mode_get,
+		.put = cs42l71_adc_mode_put,
+		.private_value = 0,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Mic 3+4 ADC Mode",
+		.info = cs42l71_adc_mode_info,
+		.get = cs42l71_adc_mode_get,
+		.put = cs42l71_adc_mode_put,
+		.private_value = 1,
 	},
 };
 
@@ -1873,6 +1972,8 @@ static int cs42l71_probe(struct spi_device *spi)
 	struct cs42l71 *cs;
 	struct dentry *dbg;
 	u8 id[CS42L71_ID_REGS] = { };
+	u8 mode[CS42L71_ADCS] = { };
+	unsigned int i;
 	bool have_ctl5;
 	u8 ctl5;
 	int ret;
@@ -1951,8 +2052,14 @@ static int cs42l71_probe(struct spi_device *spi)
 	ret = cs42l71_init_regs(cs);
 	if (!ret)
 		ret = cs42l71_htd_on(cs);
+	for (i = 0; !ret && i < CS42L71_ADCS; i++)
+		ret = cs42l71_read8(cs, cs42l71_adc_mode_reg[i], &mode[i], 1);
 	if (ret)
 		return dev_err_probe(cs->dev, ret, "register init failed\n");
+	for (i = 0; i < CS42L71_ADCS; i++)
+		cs->adc_mode_reset[i] = mode[i] & CS42L71_ADC_MODE_MASK;
+	dev_info(cs->dev, "ADC1/ADC2 mode registers at reset: %02x %02x\n",
+		 mode[0], mode[1]);
 
 	/* in the debugfs root like the other two, and gone again on unbind */
 	dbg = debugfs_create_file("cs42l71-jack-regs", 0400, NULL, cs, &cs42l71_jack_regs_fops);
