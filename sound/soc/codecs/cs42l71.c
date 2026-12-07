@@ -525,11 +525,31 @@ static int cs42l71_run_seq(struct cs42l71 *cs, const struct cs42l71_upd *seq,
 	return 0;
 }
 
+/*
+ * bd8988, run by iOS right after the power-up: one register at 0x25 in
+ * each of the built-in mics' two ADC blocks (ADC1, page 0x12: Mic 1 and
+ * 2; ADC2, page 0x13: Mic 3 and 4), written behind the 0x000010 key.
+ * What the value trims is not known.
+ */
+static const struct {
+	u32 reg;
+	u8 val;
+} cs42l71_adc_trim[] = {
+	{ 0x000010, 0x99 },	/* key */
+	{ 0x120025, 0x66 },
+	{ 0x130025, 0x66 },
+	{ 0x000010, 0x00 },
+};
+
 static int cs42l71_init_regs(struct cs42l71 *cs)
 {
+	unsigned int i;
 	int ret;
 
 	ret = cs42l71_run_seq(cs, cs42l71_init_seq, ARRAY_SIZE(cs42l71_init_seq));
+	for (i = 0; !ret && i < ARRAY_SIZE(cs42l71_adc_trim); i++)
+		ret = cs42l71_write8(cs, cs42l71_adc_trim[i].reg,
+				     cs42l71_adc_trim[i].val);
 	if (ret)
 		return ret;
 	/* XSP frame: LRCK high 48, frame 96 (32-bit words, [10:0]) */
