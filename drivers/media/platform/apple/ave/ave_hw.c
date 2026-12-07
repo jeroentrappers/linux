@@ -687,21 +687,6 @@ struct ave_hw {
  * the first half minute after boot) a stream with B pictures had pictures
  * answered without their coded data, then a firmware exception.
  */
-/*
- * AppleAVEH8's B pictures: without VideoParams +0x318 the firmware never
- * answered the first B picture and the encoder stayed wedged until the next
- * boot; with it they are untested so far, hence off unless asked for.
- */
-static bool h8_bframes;
-module_param(h8_bframes, bool, 0444);
-MODULE_PARM_DESC(h8_bframes, "A8/A9: offer B pictures (VideoParams +0x318, untested)");
-
-/* B pictures between anchors this encoder codes */
-unsigned int ave_hw_max_bframes(struct ave_dev *ave)
-{
-	return ave->hw->var->codec_word || h8_bframes ? AVE_MAX_B : 0;
-}
-
 unsigned int ave_hw_max_inflight(const struct ave_ctx *ctx)
 {
 	if (ctx->params.bframes || READ_ONCE(ctx->ave->hw->n_sessions) > 1)
@@ -3279,7 +3264,7 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 	if (p->aq)
 		s->tools |= HEVC_CU_QP_DELTA;	/* with QPMod, as iOS; alone it hangs */
 	ave_slice_map(s, p);
-	s->bframes = min_t(u32, p->bframes, ave_hw_max_bframes(ctx->ave));
+	s->bframes = min_t(u32, p->bframes, AVE_MAX_B);
 	s->n_recon = s->bframes ? 3 : 2;
 	s->ref_new = 0;			/* the first anchor writes set 1 */
 	s->ref_old = -1;
