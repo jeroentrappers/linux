@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_APPLE_MSR
+	tristate "Apple M2 scaler (MSR) bring-up driver"
+	depends on IOMMU_API && DEBUG_FS
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  Bring-up driver for the M2 scaler and colour space converter of the
+	  Apple S8000/S8003 (A9). It only exposes debugfs files that read the
+	  block's version and registers and run single test frames, to check
+	  the register map before a V4L2 mem2mem driver is written.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called apple-msr.
