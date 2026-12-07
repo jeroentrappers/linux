@@ -21,6 +21,11 @@
  * entry per location ID; version 2 records, as on the iPhone 8 Plus, go to
  * the firmware unchanged, and so does any record here. Without the
  * sensitivity matrix the firmware reports the field uncorrected.
+ *
+ * The S8000's firmware (an Alps HSCDTD601A too) also sends its samples as
+ * report 0xc3 and takes the same tags. It reads the orientation's rows
+ * from bytes 4, 8 and 12 whatever the version word, and the sensitivity
+ * matrix only from a record of 36 bytes or more.
  */
 
 #include <linux/completion.h>
@@ -33,6 +38,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/printk.h>
 #include <linux/soc/apple/aop.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
@@ -170,8 +176,12 @@ static void apple_aop_compass_report(void *cookie, u16 subtype, const void *data
 	unsigned long flags;
 	int i;
 
-	if (subtype != AOP_REPORT_COMPASS || len < AOP_COMPASS_LEN)
+	if (subtype != AOP_REPORT_COMPASS || len < AOP_COMPASS_LEN) {
+		dev_dbg(compass->dev, "report 0x%x, %zu bytes\n", subtype, len);
+		print_hex_dump_debug("apple-aop-compass: ", DUMP_PREFIX_OFFSET, 16, 1,
+				     data, len, false);
 		return;
+	}
 
 	spin_lock_irqsave(&compass->sample_lock, flags);
 	for (i = 0; i < 3; i++)
