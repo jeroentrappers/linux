@@ -96,6 +96,14 @@
 	status = "okay";
 };
 
+&msr {
+	status = "okay";
+};
+
+&dart_msr {
+	status = "okay";
+};
+
 /*
  * The Taptic Engine: a linear actuator on a second CS35L19 (ADT
  * i2c1/audio-actuator: audio-control,cs35l19 @0x41, reset AP GPIO 116,
