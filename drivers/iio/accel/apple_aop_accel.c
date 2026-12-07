@@ -52,6 +52,9 @@
 struct apple_aop_accel_hw {
 	/* No separate raw sample stream (raw interval 0) */
 	bool no_raw_stream;
+	/* The factory calibration the firmware takes */
+	const struct apple_aop_calibration *calibration;
+	unsigned int num_calibration;
 };
 
 struct apple_aop_accel {
@@ -309,6 +312,20 @@ static const struct apple_aop_calibration apple_aop_accel_calibration[] = {
 	{ "apple,accel-interrupt-calibration", 0x19, 3 },
 };
 
+/*
+ * The S8000's firmware keeps the interrupt calibration for its motion
+ * detection only. It takes version 1 and 2 records, and version 3
+ * records of at least 36 bytes (one entry per sensor); it rejects the
+ * 16-byte version 3 record of the iPhone 6s. Readings do not depend on it, so do not count
+ * it towards a complete calibration.
+ */
+static const struct apple_aop_calibration apple_aop_accel_s8000_calibration[] = {
+	{ "apple,low-temp-accel-offset", 0x1a, 1 },
+	{ "apple,accel-sensitivity-calibration", 0x0b, 2 },
+	{ "apple,accel-range-sensitivity-cal", 0x27, 2 },
+	{ "apple,accel-interrupt-calibration", 0x19, 0 },
+};
+
 static int apple_aop_accel_buffer_postenable(struct iio_dev *indio_dev)
 {
 	struct apple_aop_accel *accel = iio_priv(indio_dev);
@@ -401,8 +418,8 @@ static int apple_aop_accel_probe(struct platform_device *pdev)
 	 * Without the calibration state the S8000's firmware stays silent; the
 	 * T8010's reports anyway, so carry on either way.
 	 */
-	ret = apple_aop_calibrate(service, dev, apple_aop_accel_calibration,
-				  ARRAY_SIZE(apple_aop_accel_calibration));
+	ret = apple_aop_calibrate(service, dev, accel->hw->calibration,
+				  accel->hw->num_calibration);
 	if (ret)
 		dev_warn(dev, "calibration state not set: %d\n", ret);
 
@@ -415,9 +432,14 @@ static int apple_aop_accel_probe(struct platform_device *pdev)
 
 static const struct apple_aop_accel_hw apple_aop_accel_s8000 = {
 	.no_raw_stream = true,
+	.calibration = apple_aop_accel_s8000_calibration,
+	.num_calibration = ARRAY_SIZE(apple_aop_accel_s8000_calibration),
 };
 
-static const struct apple_aop_accel_hw apple_aop_accel_t8010 = { };
+static const struct apple_aop_accel_hw apple_aop_accel_t8010 = {
+	.calibration = apple_aop_accel_calibration,
+	.num_calibration = ARRAY_SIZE(apple_aop_accel_calibration),
+};
 
 static const struct of_device_id apple_aop_accel_of_match[] = {
 	{ .compatible = "apple,s8000-aop-accel", .data = &apple_aop_accel_s8000 },
