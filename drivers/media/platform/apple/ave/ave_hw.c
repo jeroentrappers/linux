@@ -2310,7 +2310,14 @@ static int h8_init(struct ave_hw *hw, struct ave_session *s, const struct ave_pa
 	vp = cmd + H8_VP;
 	put_unaligned_le32(aw, vp + 0x00);
 	put_unaligned_le32(ah, vp + 0x04);
-	put_unaligned_le32(0xf, vp + 0x08);
+	/*
+	 * EnableSelStatsFlags (iOS 0xf) makes the firmware write per-MB
+	 * statistics to the picture's StatsMapBuffer (PictureMeta +0x7b0);
+	 * without one it writes them to address 0, a DART fault storm of
+	 * about 600 interrupts per picture. Nothing here reads them, and the
+	 * stream is bit-identical without them.
+	 */
+	put_unaligned_le32(0, vp + 0x08);
 	put_unaligned_le32(big ? 2047 : 1023, vp + 0x10);
 	put_unaligned_le32(big ? 16 : 64, vp + 0x14);
 	put_unaligned_le32(big || s->cabac ? 0 : 576, vp + 0x18);
@@ -4094,7 +4101,7 @@ static void h8_idr_test(struct ave_hw *hw)
 	vp = init + H8_VP;
 	put_unaligned_le32(w, vp + 0x00);
 	put_unaligned_le32(h, vp + 0x04);
-	put_unaligned_le32(0xf, vp + 0x08);
+	put_unaligned_le32(0, vp + 0x08);	/* no stats buffer */
 	put_unaligned_le32(big ? 2047 : 1023, vp + 0x10);
 	put_unaligned_le32(big ? 16 : 64, vp + 0x14);
 	put_unaligned_le32(big ? 0 : 576, vp + 0x18);
