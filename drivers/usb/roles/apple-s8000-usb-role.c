@@ -13,6 +13,9 @@
  * <linux/usb/apple-s8000-role.h>). Host entry also powers the accessory
  * through the PMIC's accessory LDO (LDO5) and its switch, after routing the
  * Tristar ACC pin to the power rail, as iOS does.
+ *
+ * The accessory LDO registers come from each PMIC's iOS LDO table: the
+ * D2365 (Angel) of the iPad 5 and the D2255 (Antigua) of the A9 iPhones.
  */
 
 #include <linux/bitfield.h>
@@ -52,12 +55,46 @@
 /* DRAM is at 0x8_0000_0000; the bus dma-ranges hand out 32-bit addresses. */
 #define REMAP_TO_DRAM			(REMAP_EN | FIELD_PREP(REMAP_UPPER, 0x8))
 
-/* D2365 accessory LDO (LDO5) */
-#define D2365_LDO5_ENABLE		0x0310
-#define D2365_LDO5_EN			BIT(0)
-/* Keeps the rail up while the system sleeps. */
-#define D2365_LDO5_SLEEP_EN		GENMASK(3, 1)
-#define D2365_LDO5_SWITCH		0x2603
+/**
+ * struct apple_usb_role_pmic - the PMIC's accessory LDO (LDO5)
+ * @enable: enable register; bit 0 turns the LDO on
+ * @sleep_en: bits of @enable that keep the rail up while the system sleeps,
+ *	0 if the board does not use sleep power
+ * @sw: switch register, written whole: 1 or 0
+ */
+struct apple_usb_role_pmic {
+	u16 enable;
+	u8 sleep_en;
+	u16 sw;
+};
+
+#define ACC_LDO_EN			BIT(0)
+
+/*
+ * D2365 (Angel, iPad 5): LDO5 enable 0x0310, switch 0x2603, and the
+ * sleep enable in bits 3:1 of the enable register.
+ */
+static const struct apple_usb_role_pmic apple_usb_role_d2365 = {
+	.enable = 0x0310,
+	.sleep_en = GENMASK(3, 1),
+	.sw = 0x2603,
+};
+
+/*
+ * D2255 (Antigua, A9 iPhones). The ADT dock node names acc_pwr pmuL(0x5),
+ * acc_sw_en pmuL(0x80000005) and acc_sleep_pwr pmuL(0x21c). iOS 15.8.8's
+ * D2255 LDO table (12-byte entries at 0xfffffff0059cc58e, used by _setLDO
+ * at 0xfffffff0069337f4) gives LDO index 5 the enable register 0x030e
+ * bit 0 and a switch at its voltage register 0x2600 plus 2, 0x2602; index
+ * 28 (the sleep function) is register 0x030e mask 0x0e. The iPhones' ADT
+ * has no supports-acc_sleep_pwr, without which iOS's Tristar driver does
+ * not request sleep power, so the sleep bits stay alone.
+ */
+static const struct apple_usb_role_pmic apple_usb_role_d2255 = {
+	.enable = 0x030e,
+	.sleep_en = 0,
+	.sw = 0x2602,
+};
 
 /* CBTL1610 (Tristar) */
 #define TRISTAR_DX_CONTROL		0x01
@@ -87,6 +124,7 @@ struct apple_usb_role {
 	struct device_node *ehci_np;
 	struct device_node *ohci_np;
 	struct regmap *pmic;
+	const struct apple_usb_role_pmic *pmic_regs;
 	struct i2c_client *tristar;
 
 	struct usb_role_switch *sw;
@@ -166,21 +204,24 @@ static int apple_usb_role_tristar_write(struct apple_usb_role *ur, u8 reg, u8 va
 
 static int apple_usb_role_ldo5(struct apple_usb_role *ur, bool on)
 {
-	return regmap_update_bits(ur->pmic, D2365_LDO5_ENABLE, D2365_LDO5_EN,
-				  on ? D2365_LDO5_EN : 0);
+	return regmap_update_bits(ur->pmic, ur->pmic_regs->enable, ACC_LDO_EN,
+				  on ? ACC_LDO_EN : 0);
 }
 
 static int apple_usb_role_ldo5_switch(struct apple_usb_role *ur, bool on)
 {
 	/* iOS writes the whole register: 1 or 0. */
-	return regmap_write(ur->pmic, D2365_LDO5_SWITCH, on);
+	return regmap_write(ur->pmic, ur->pmic_regs->sw, on);
 }
 
 static int apple_usb_role_ldo5_sleep(struct apple_usb_role *ur, bool on)
 {
-	return regmap_update_bits(ur->pmic, D2365_LDO5_ENABLE,
-				  D2365_LDO5_SLEEP_EN,
-				  on ? D2365_LDO5_SLEEP_EN : 0);
+	u8 mask = ur->pmic_regs->sleep_en;
+
+	if (!mask)
+		return 0;
+	return regmap_update_bits(ur->pmic, ur->pmic_regs->enable, mask,
+				  on ? mask : 0);
 }
 
 /*
@@ -665,6 +706,15 @@ static int apple_usb_role_get_pmic(struct apple_usb_role *ur)
 	np = of_parse_phandle(ur->dev->of_node, "apple,pmic", 0);
 	if (!np)
 		return 0;
+	if (of_device_is_compatible(np, "apple,angel-pmic"))
+		ur->pmic_regs = &apple_usb_role_d2365;
+	else if (of_device_is_compatible(np, "apple,antigua-pmic"))
+		ur->pmic_regs = &apple_usb_role_d2255;
+	if (!ur->pmic_regs) {
+		dev_err(ur->dev, "%pOF: unknown accessory LDO\n", np);
+		of_node_put(np);
+		return -ENODEV;
+	}
 	client = of_find_i2c_device_by_node(np);
 	of_node_put(np);
 	if (!client)
