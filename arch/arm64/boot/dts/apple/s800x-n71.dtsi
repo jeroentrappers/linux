@@ -224,3 +224,37 @@
 		};
 	};
 };
+
+/*
+ * The NFC controller (ADT uart3/stockholm, nfc,primary,gpio; an NXP PN66V)
+ * on UART3: TX 88 and RTS 90, RX and CTS follow them. iOS talks NCI to it
+ * from user space at 115200 baud, 8N1 with RTS/CTS, and drives VEN through
+ * D2255 GPIO 15 (function-enable), download request on AP GPIO 50 and
+ * device wake on AP GPIO 79. No kernel driver binds it yet: the port is a
+ * plain tty for user-space bring-up, and line 15 is freed for it.
+ */
+/ {
+	aliases {
+		serial3 = &serial3;
+	};
+};
+
+&pinctrl_ap {
+	nfc_uart3_pins: nfc-uart3-pins {
+		pinmux = <APPLE_PINMUX(88, 1)>,
+			 <APPLE_PINMUX(89, 1)>,
+			 <APPLE_PINMUX(90, 1)>,
+			 <APPLE_PINMUX(91, 1)>;
+	};
+};
+
+&pmu_gpio {
+	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <11 1>, <13 1>, <16 5>;
+};
+
+&serial3 {
+	pinctrl-0 = <&nfc_uart3_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+	status = "okay";
+};
