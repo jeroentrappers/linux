@@ -487,8 +487,15 @@ static int aic_irq_set_type(struct irq_data *d, unsigned int type)
 	return (type == IRQ_TYPE_LEVEL_HIGH || type == IRQ_TYPE_EDGE_RISING) ? 0 : -EINVAL;
 }
 
+/*
+ * The only system sleep state is suspend-to-idle: the cores wait in WFI and
+ * any unmasked interrupt wakes them, so there is no separate wake setup. An
+ * interrupt armed for wakeup stays unmasked over suspend, which is all it
+ * takes.
+ */
 static struct irq_chip aic_chip = {
 	.name = "AIC",
+	.flags = IRQCHIP_SKIP_SET_WAKE,
 	.irq_mask = aic_irq_mask,
 	.irq_unmask = aic_irq_unmask,
 	.irq_eoi = aic_irq_eoi,
@@ -498,6 +505,7 @@ static struct irq_chip aic_chip = {
 
 static struct irq_chip aic2_chip = {
 	.name = "AIC2",
+	.flags = IRQCHIP_SKIP_SET_WAKE,
 	.irq_mask = aic_irq_mask,
 	.irq_unmask = aic_irq_unmask,
 	.irq_eoi = aic_irq_eoi,
