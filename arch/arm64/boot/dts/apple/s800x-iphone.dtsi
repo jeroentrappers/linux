@@ -187,6 +187,17 @@
 		       "0", "0", "1";
 };
 
+/*
+ * The firmware rotates the compass into the device's axes itself, by the
+ * compass-orientation that the bootloader copies from the Apple device
+ * tree; to be confirmed on the device.
+ */
+&aop_compass {
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "1";
+};
+
 /* The USB device controller tells the SN2400 driver what the USB host allows. */
 &usbdev {
 	usb-psy-name = "usb";
