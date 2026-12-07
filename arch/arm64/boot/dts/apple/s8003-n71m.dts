@@ -13,3 +13,25 @@
 	compatible = "apple,n71m", "apple,s8003", "apple,arm-platform";
 	model = "Apple iPhone 6s (TSMC)";
 };
+
+/*
+ * ADT i2c1/tristar: tristar,cbtl1610 @0x1a, interrupt AP GPIO 3. No driver
+ * binds it yet; the node names it for the Lightning port's role switch.
+ */
+&i2c1 {
+	tristar: port-controller@1a {
+		compatible = "nxp,cbtl1610";
+		reg = <0x1a>;
+	};
+};
+
+/*
+ * The Lightning port's host pair (EHCI + OHCI behind the AUSB PHY), for
+ * bring-up. Without apple,pmic and apple,tristar the host role neither
+ * powers the accessory (D2255 LDO5) nor rewrites the Tristar routes, so
+ * only an externally powered camera adapter can work. Nothing sets the
+ * host role yet; the device role is unchanged.
+ */
+&usb_role {
+	status = "okay";
+};
