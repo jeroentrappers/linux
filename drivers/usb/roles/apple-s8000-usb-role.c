@@ -19,6 +19,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/i2c.h>
@@ -35,6 +36,7 @@
 #include <linux/usb/apple-s8000-role.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/role.h>
+#include <linux/workqueue.h>
 
 #include "apple-s8000-tristar-route.h"
 
@@ -128,6 +130,10 @@ struct apple_usb_role {
 	struct i2c_client *tristar;
 
 	struct usb_role_switch *sw;
+
+	/* Experiment only: the debugfs host role and its timeout. */
+	struct dentry *debugfs;
+	struct delayed_work debug_return;
 
 	/* Serializes role changes, accessory power and the state below. */
 	struct mutex lock;
@@ -680,6 +686,91 @@ int apple_s8000_usb_role_monitor(struct usb_role_switch *sw,
 EXPORT_SYMBOL_GPL(apple_s8000_usb_role_monitor);
 
 /* -------------------------------------------------------------------- */
+/* Experiment only: a timed host role from debugfs */
+
+/*
+ * The A9 iPhones have no Lightning accessory policy yet, so nothing sets the
+ * host role. For bring-up, writing N (1 to 600) to
+ * <debugfs>/apple-s8000-usb-role/host makes the port a host for N seconds,
+ * then the device role comes back on its own: the phone's only link is
+ * often the USB gadget, which a host role takes away. Writing 0 returns at
+ * once. The host entry is the policy's: accessory power and Tristar routing
+ * happen only if the device tree names the PMIC and the Tristar.
+ */
+#define APPLE_USB_ROLE_DEBUG_MAX_S	600
+
+static void apple_usb_role_debug_return(struct work_struct *work)
+{
+	struct apple_usb_role *ur = container_of(to_delayed_work(work),
+						 struct apple_usb_role, debug_return);
+
+	dev_info(ur->dev, "debugfs host role timed out\n");
+	apple_usb_role_set(ur->sw, USB_ROLE_DEVICE);
+}
+
+static ssize_t apple_usb_role_debug_write(struct file *file, const char __user *ubuf,
+					  size_t count, loff_t *ppos)
+{
+	struct apple_usb_role *ur = file->private_data;
+	unsigned int secs;
+	int ret;
+
+	ret = kstrtouint_from_user(ubuf, count, 0, &secs);
+	if (ret)
+		return ret;
+	if (secs > APPLE_USB_ROLE_DEBUG_MAX_S)
+		return -ERANGE;
+
+	cancel_delayed_work_sync(&ur->debug_return);
+	if (!secs) {
+		apple_usb_role_set(ur->sw, USB_ROLE_DEVICE);
+		return count;
+	}
+	dev_info(ur->dev, "debugfs host role for %u s\n", secs);
+	ret = apple_usb_role_set(ur->sw, USB_ROLE_HOST);
+	if (ret) {
+		dev_err(ur->dev, "debugfs host role: %d\n", ret);
+		return ret;
+	}
+	schedule_delayed_work(&ur->debug_return, secs * HZ);
+	return count;
+}
+
+static ssize_t apple_usb_role_debug_read(struct file *file, char __user *ubuf,
+					 size_t count, loff_t *ppos)
+{
+	struct apple_usb_role *ur = file->private_data;
+	const char *s = READ_ONCE(ur->role) == USB_ROLE_HOST ? "host\n" : "device\n";
+
+	return simple_read_from_buffer(ubuf, count, ppos, s, strlen(s));
+}
+
+static const struct file_operations apple_usb_role_debug_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = apple_usb_role_debug_read,
+	.write = apple_usb_role_debug_write,
+	.llseek = default_llseek,
+};
+
+/* Runs before the teardown, so no timeout fires once the switch is going. */
+static void apple_usb_role_debug_remove(void *data)
+{
+	struct apple_usb_role *ur = data;
+
+	debugfs_remove_recursive(ur->debugfs);
+	cancel_delayed_work_sync(&ur->debug_return);
+}
+
+static int apple_usb_role_debug_init(struct apple_usb_role *ur)
+{
+	INIT_DELAYED_WORK(&ur->debug_return, apple_usb_role_debug_return);
+	ur->debugfs = debugfs_create_dir("apple-s8000-usb-role", NULL);
+	debugfs_create_file("host", 0600, ur->debugfs, ur, &apple_usb_role_debug_fops);
+	return devm_add_action_or_reset(ur->dev, apple_usb_role_debug_remove, ur);
+}
+
+/* -------------------------------------------------------------------- */
 /* Probe */
 
 static void apple_usb_role_put_device(void *data)
@@ -860,6 +951,9 @@ static int apple_usb_role_probe(struct platform_device *pdev)
 		return ret;
 	/* Runs before the switch goes away: no role change can race it. */
 	ret = devm_add_action_or_reset(dev, apple_usb_role_teardown, ur);
+	if (ret)
+		return ret;
+	ret = apple_usb_role_debug_init(ur);
 	if (ret)
 		return ret;
 
