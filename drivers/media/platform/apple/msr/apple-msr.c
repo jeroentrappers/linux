@@ -99,9 +99,9 @@
 #define   MSR_PL_SIZE_H		GENMASK(30, 16)
 
 /*
- * The destination is the source flipped top to bottom if VFLIP is set, then
- * turned clockwise by a number of quarter turns. The scalers work before the
- * turn: with an odd number of quarters, the vertical scaler makes the
+ * The destination is the source turned clockwise by a number of quarter
+ * turns, then flipped top to bottom if VFLIP is set. The scalers work before
+ * the turn: with an odd number of quarters, the vertical scaler makes the
  * destination's width and the horizontal one its height.
  */
 #define MSR_ROTATION		0x300
@@ -1055,15 +1055,17 @@ static int msr_s_selection(struct file *file, void *priv, struct v4l2_selection 
 /* ---- controls ---- */
 
 /*
- * The flips apply to the source, then the rotation. A horizontal flip is a
- * vertical one and a half turn.
+ * The controls flip the source, then turn it; the block turns, then flips.
+ * A horizontal flip is a vertical flip and a half turn, and a turn before a
+ * vertical flip is the opposite turn after it.
  */
 static u32 msr_rotation(int degrees, bool hflip, bool vflip)
 {
-	u32 quarters = degrees / 90 + (hflip ? 2 : 0);
+	int quarters = degrees / 90;
 
-	return FIELD_PREP(MSR_ROT_QUARTERS, quarters & 3) |
-	       (hflip != vflip ? MSR_ROT_VFLIP : 0);
+	if (hflip == vflip)
+		return FIELD_PREP(MSR_ROT_QUARTERS, (quarters + (hflip ? 2 : 0)) & 3);
+	return FIELD_PREP(MSR_ROT_QUARTERS, ((hflip ? 2 : 0) - quarters) & 3) | MSR_ROT_VFLIP;
 }
 
 static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
