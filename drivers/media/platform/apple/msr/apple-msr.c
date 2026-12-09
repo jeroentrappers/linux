@@ -77,8 +77,9 @@
 #define  MSR_SCALE_STEP_A	0x0c
 #define  MSR_SCALE_STEP_B	0x10
 
-/* Hardware format code of 8-bit 4:2:0 in two planes, from the S8000 table */
-#define MSR_FMT_NV12		0x11
+/* Hardware format codes of 8-bit YCbCr in two planes, measured on the A9 */
+#define MSR_FMT_NV12		0x10	/* 4:2:0 semi-planar */
+#define MSR_FMT_NV16		0x11	/* 4:2:2 semi-planar */
 /* The scale steps are unsigned 3.19 fixed point, shifted up by one */
 #define MSR_STEP_FRAC		19
 
@@ -108,7 +109,7 @@ struct apple_msr {
 
 static unsigned int fmt_code = MSR_FMT_NV12;
 module_param(fmt_code, uint, 0644);
-MODULE_PARM_DESC(fmt_code, "hardware format code for both surfaces (default 0x11, NV12)");
+MODULE_PARM_DESC(fmt_code, "hardware format code for both surfaces (default 0x10, NV12; 0x11 is NV16)");
 
 static void msr_write(struct apple_msr *msr, u32 reg, u32 val)
 {
@@ -253,7 +254,11 @@ static int msr_surface_alloc(struct apple_msr *msr, struct msr_surface *surf,
 	surf->width = width;
 	surf->height = height;
 	surf->pitch = ALIGN(width, 64);
-	surf->size = surf->pitch * height + surf->pitch * (height / 2);
+	/*
+	 * Room for a chroma plane of full height, so that the 4:2:2 and other
+	 * format codes tried with fmt_code stay inside the buffer.
+	 */
+	surf->size = surf->pitch * height * 2;
 	surf->cpu = dma_alloc_coherent(msr->dev, surf->size, &surf->iova,
 				       GFP_KERNEL);
 	return surf->cpu ? 0 : -ENOMEM;
@@ -341,7 +346,8 @@ static int apple_msr_run(struct apple_msr *msr, u32 sw, u32 sh, u32 dw, u32 dh)
 	struct msr_surface src = {}, dst = {};
 	bool scale = sw != dw || sh != dh;
 	unsigned long left;
-	u32 bad = 0, first = U32_MAX, untouched;
+	u32 bad = 0, first = U32_MAX, untouched, below = 0, i;
+	const u8 *tail;
 	int ret;
 
 	ret = msr_surface_alloc(msr, &src, sw, sh);
@@ -405,14 +411,18 @@ static int apple_msr_run(struct apple_msr *msr, u32 sw, u32 sh, u32 dw, u32 dh)
 	}
 
 	untouched = msr_count_untouched(&dst, 0x5a);
+	/* bytes written below the NV12 chroma rows: a 4:2:2 or larger layout */
+	tail = (const u8 *)dst.cpu + dst.pitch * (dh + dh / 2);
+	for (i = 0; i < dst.pitch * (dh - dh / 2); i++)
+		below += tail[i] != 0x5a;
 	if (!scale)
 		bad = msr_compare(&src, &dst, &first);
 
 	snprintf(msr->result, sizeof(msr->result),
-		 "%ux%u -> %ux%u fmt %#x: irq_status %#x frames %u debug %#x, %u bytes left at fill, %u differ (first at y %u x %u)\n",
+		 "%ux%u -> %ux%u fmt %#x: irq_status %#x frames %u debug %#x, %u bytes left at fill, %u differ (first at y %u x %u), %u written below the NV12 chroma\n",
 		 sw, sh, dw, dh, fmt_code, msr->irq_status,
 		 msr_read(msr, MSR_FRAME_COUNT), msr_read(msr, MSR_DEBUG_STATUS),
-		 untouched, bad, first >> 16, first & 0xffff);
+		 untouched, bad, first >> 16, first & 0xffff, below);
 	if (!(msr->irq_status & MSR_IRQ_DONE) || bad)
 		ret = -EIO;
 
