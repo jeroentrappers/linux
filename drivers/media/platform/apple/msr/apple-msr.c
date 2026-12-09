@@ -1278,6 +1278,8 @@ static int msr_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	src->ops = &msr_qops;
 	src->mem_ops = &vb2_dma_contig_memops;
+	/* the block is not coherent: let the client ask for cached buffers */
+	src->allow_cache_hints = 1;
 	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src->lock = &ctx->msr->lock;
 	src->dev = ctx->msr->dev;
@@ -1290,6 +1292,7 @@ static int msr_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	dst->ops = &msr_qops;
 	dst->mem_ops = &vb2_dma_contig_memops;
+	dst->allow_cache_hints = 1;
 	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst->lock = &ctx->msr->lock;
 	dst->dev = ctx->msr->dev;
