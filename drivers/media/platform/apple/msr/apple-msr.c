@@ -1,50 +1,56 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple M2 scaler and colour space converter ("MSR"), bring-up driver
+ * Apple M2 scaler and colour space converter ("MSR"): a V4L2 mem2mem scaler
  *
  * The S8000/S8003 (A9) scaler is the block iOS drives with
  * AppleM2ScalerCSCDriver through its AppleM2ScalerCSCHalMSR4 HAL (ADT
- * "scaler,s8000", hardware-version 3). It reads a source surface and writes a
- * destination surface through its own DART, scaling, converting colour space
- * and rotating on the way. There is no firmware: the host programs the source
- * and destination registers and starts a frame.
+ * "scaler,s8000", hardware-version 3, version register 0x50000). It reads a
+ * source surface and writes a destination surface through its own DART,
+ * scaling with two polyphase filters on the way (9 taps vertically, 15
+ * horizontally, 32 phases). There is no firmware: the host programs the two
+ * surfaces and the scalers, starts a frame, and one interrupt ends it.
  *
- * This first driver only exposes debugfs files to check what is understood of
- * the block: the version register, a register dump, a soft reset, and one
- * NV12 to NV12 frame between two buffers it allocates. The register map comes
- * from reading the iOS 15 driver and is not documented anywhere else, so every
- * name here is a working name.
+ * This driver scales and converts between 8-bit YCbCr in two planes: NV12,
+ * NV16 and NV24. The source can be cropped. It loads the filters iOS loads by
+ * default, picked by the scale ratio. The block's colour space converter,
+ * dither, rotation and RGB formats are not used yet, so the pictures keep
+ * their colorimetry.
+ *
+ * The register names are working names, read from the iOS driver; see
+ * re/SCALER-6S.md in the linux-on-iphone6 tree for what is known of them.
  */
 
 #include <linux/bitfield.h>
-#include <linux/completion.h>
-#include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
-#include <linux/seq_file.h>
 #include <linux/slab.h>
-#include <linux/uaccess.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 
-/* Global control. Write 1 then 0, and the read returns the version. */
+#include "apple-msr-filters.h"
+
+#define MSR_NAME		"apple-msr"
+
+/* Global control. Write 1, then 0, and the version reads back. */
 #define MSR_VERSION		0x000
 #define MSR_RESET		0x004
-#define MSR_STATUS		0x00c
-#define  MSR_STATUS_BUSY	BIT(0)
-#define MSR_STATE		0x018
 #define MSR_IRQ_EN		0x01c
 #define  MSR_IRQ_DONE		BIT(0)
 #define  MSR_IRQ_DEBUG		BIT(1)
-#define  MSR_IRQ_RDWR_ERR	(BIT(3) | BIT(4))
-#define  MSR_IRQ_ALL		(MSR_IRQ_DONE | MSR_IRQ_DEBUG | MSR_IRQ_RDWR_ERR)
+#define  MSR_IRQ_RD_ERR		BIT(3)
+#define  MSR_IRQ_WR_ERR		BIT(4)
+#define  MSR_IRQ_ERRORS		(MSR_IRQ_DEBUG | MSR_IRQ_RD_ERR | MSR_IRQ_WR_ERR)
+#define  MSR_IRQ_ALL		(MSR_IRQ_DONE | MSR_IRQ_ERRORS)
 #define MSR_IRQ_STATUS		0x020
-#define MSR_FRAME_COUNT		0x024
 #define MSR_START		0x080
 #define MSR_ALPHA		0x090
 #define MSR_DMA_CFG		0x094
@@ -71,488 +77,889 @@
 #define MSR_ROTATION		0x300
 #define MSR_CSC_CTRL		0x600
 #define MSR_DITHER_CTRL		0xa00
-#define MSR_SCALE0		0x1000
-#define MSR_SCALE1		0x2000
-#define  MSR_SCALE_EN		0x00
-#define  MSR_SCALE_STEP_A	0x0c
-#define  MSR_SCALE_STEP_B	0x10
 
-/* Hardware format codes of 8-bit YCbCr in two planes, measured on the A9 */
-#define MSR_FMT_NV12		0x10	/* 4:2:0 semi-planar */
-#define MSR_FMT_NV16		0x11	/* 4:2:2 semi-planar */
-/* The scale steps are unsigned 3.19 fixed point, shifted up by one */
+/*
+ * The vertical scaler at 0x1000, the horizontal one at 0x2000. Each scales
+ * luma and chroma with steps and initial phases of their own; the filter
+ * registers hold the chroma coefficient in the high half and the luma one in
+ * the low half.
+ */
+#define MSR_SCALE_V		0x1000
+#define MSR_SCALE_H		0x2000
+#define  MSR_SC_ENABLE		0x00
+#define  MSR_SC_INIT_Y		0x04
+#define  MSR_SC_INIT_C		0x08
+#define  MSR_SC_STEP_Y		0x0c
+#define  MSR_SC_STEP_C		0x10
+#define  MSR_SC_FILTER		0x400
+#define MSR_TAPS_V		9
+#define MSR_TAPS_H		15
+
+/* Steps: source/destination in unsigned 3.19, shifted up by one */
 #define MSR_STEP_FRAC		19
+#define MSR_STEP_ONE		BIT(MSR_STEP_FRAC)
+/* Initial phases: signed 1.20 in 21 bits */
+#define MSR_INIT_ONE		BIT(20)
+#define MSR_INIT_MASK		GENMASK(20, 0)
 
-#define MSR_TIMEOUT_MS		500
+#define MSR_MIN_SIZE		16
+#define MSR_MAX_SIZE		4096
+/* the filter sets iOS has go from upscaling to 4:1 */
+#define MSR_MAX_RATIO		4
+#define MSR_PITCH_ALIGN		64
+#define MSR_TIMEOUT_MS		1000
 
-/* The register windows iOS dumps for this HAL, [start, last] */
-static const u32 msr_dump_ranges[][2] = {
-	{ 0x0000, 0x0048 }, { 0x0080, 0x00e0 }, { 0x0100, 0x0128 },
-	{ 0x0200, 0x0228 }, { 0x0300, 0x0300 }, { 0x0600, 0x063c },
-	{ 0x0900, 0x0900 }, { 0x0a00, 0x0a7c }, { 0x0b00, 0x0b0c },
-	{ 0x1000, 0x1010 }, { 0x1400, 0x187c }, { 0x2000, 0x2010 },
-	{ 0x2400, 0x2b7c }, { 0x3000, 0x3300 }, { 0x3400, 0x342c },
-	{ 0x3500, 0x353c }, { 0x3600, 0x363c }, { 0x3700, 0x37fc },
-	{ 0x3800, 0x3ffc },
+static bool center = true;
+module_param(center, bool, 0644);
+MODULE_PARM_DESC(center, "align pixel centres when scaling (1, default) or top-left corners (0)");
+
+struct msr_fmt {
+	u32 fourcc;
+	u8 code;	/* hardware format code */
+	u8 hsub, vsub;	/* chroma subsampling */
 };
 
-struct apple_msr {
+/* 8-bit YCbCr in two planes; the codes are the A9's */
+static const struct msr_fmt msr_formats[] = {
+	{ V4L2_PIX_FMT_NV12, 0x10, 2, 2 },
+	{ V4L2_PIX_FMT_NV16, 0x11, 2, 1 },
+	{ V4L2_PIX_FMT_NV24, 0x12, 1, 1 },
+};
+
+struct msr_dev {
 	struct device *dev;
 	void __iomem *regs;
 	int irq;
-	struct mutex lock;
-	struct completion done;
-	u32 irq_status;
-	struct dentry *debugfs;
-	char result[512];
+	struct v4l2_device v4l2_dev;
+	struct v4l2_m2m_dev *m2m;
+	struct video_device vdev;
+	struct mutex lock;		/* the ioctls and vb2 queues */
+	struct msr_ctx *cur;		/* the running job's */
+	u32 irq_status;			/* the interrupt's reading */
+	bool armed;			/* a frame was started and has not interrupted yet */
+	ktime_t started;
+	struct delayed_work watchdog;
 };
 
-static unsigned int fmt_code = MSR_FMT_NV12;
-module_param(fmt_code, uint, 0644);
-MODULE_PARM_DESC(fmt_code, "hardware format code for both surfaces (default 0x10, NV12; 0x11 is NV16)");
+struct msr_ctx {
+	struct v4l2_fh fh;
+	struct msr_dev *msr;
+	struct v4l2_pix_format_mplane out_fmt;	/* OUTPUT: the source */
+	struct v4l2_pix_format_mplane cap_fmt;	/* CAPTURE: the destination */
+	const struct msr_fmt *src, *dst;
+	struct v4l2_rect crop;			/* of the source */
+	u32 osequence, csequence;
+};
 
-static void msr_write(struct apple_msr *msr, u32 reg, u32 val)
+static inline void msr_w(struct msr_dev *msr, u32 reg, u32 val)
 {
-	writel(val, msr->regs + reg);
+	writel_relaxed(val, msr->regs + reg);
 }
 
-static u32 msr_read(struct apple_msr *msr, u32 reg)
+static inline u32 msr_r(struct msr_dev *msr, u32 reg)
 {
-	return readl(msr->regs + reg);
+	return readl_relaxed(msr->regs + reg);
 }
 
-static irqreturn_t apple_msr_irq(int irq, void *data)
+static struct msr_ctx *fh_to_ctx(struct v4l2_fh *fh)
 {
-	struct apple_msr *msr = data;
-	u32 status;
+	return container_of(fh, struct msr_ctx, fh);
+}
 
-	status = msr_read(msr, MSR_IRQ_STATUS);
+static struct msr_ctx *file_to_ctx(struct file *file)
+{
+	return fh_to_ctx(file->private_data);
+}
+
+static const struct msr_fmt *msr_find_fmt(u32 fourcc)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(msr_formats); i++)
+		if (msr_formats[i].fourcc == fourcc)
+			return &msr_formats[i];
+	return NULL;
+}
+
+/* ---- geometry ---- */
+
+static u32 msr_pitch_c(const struct msr_fmt *f, u32 bpl)
+{
+	return bpl * 2 / f->hsub;
+}
+
+static u32 msr_raw_size(const struct v4l2_pix_format_mplane *pix, const struct msr_fmt *f)
+{
+	u32 bpl = pix->plane_fmt[0].bytesperline;
+
+	return bpl * pix->height + msr_pitch_c(f, bpl) * (pix->height / f->vsub);
+}
+
+/* the destination sizes a source length scales to */
+static u32 msr_dst_min(u32 src)
+{
+	return max_t(u32, ALIGN(DIV_ROUND_UP(src, MSR_MAX_RATIO), 2), MSR_MIN_SIZE);
+}
+
+static u32 msr_dst_max(u32 src)
+{
+	return min_t(u32, src * MSR_MAX_RATIO, MSR_MAX_SIZE);
+}
+
+static bool msr_ratio_ok(u32 src, u32 dst)
+{
+	return dst * MSR_MAX_RATIO >= src && dst <= src * MSR_MAX_RATIO;
+}
+
+/*
+ * The block passes the samples through: without its colour space converter
+ * the destination has the source's colorimetry. The client says what that
+ * is; only an unset colour space is filled in.
+ */
+static void msr_colorimetry(struct v4l2_pix_format_mplane *pix)
+{
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT ||
+	    pix->colorspace > V4L2_COLORSPACE_DCI_P3)
+		pix->colorspace = V4L2_COLORSPACE_REC709;
+	if (pix->xfer_func > V4L2_XFER_FUNC_SMPTE2084)
+		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+	if (pix->ycbcr_enc > V4L2_YCBCR_ENC_SMPTE240M)
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	if (pix->quantization > V4L2_QUANTIZATION_LIM_RANGE)
+		pix->quantization = V4L2_QUANTIZATION_DEFAULT;
+}
+
+static void msr_copy_colorimetry(struct v4l2_pix_format_mplane *to,
+				 const struct v4l2_pix_format_mplane *from)
+{
+	to->colorspace = from->colorspace;
+	to->xfer_func = from->xfer_func;
+	to->ycbcr_enc = from->ycbcr_enc;
+	to->quantization = from->quantization;
+}
+
+static void msr_fill(struct v4l2_pix_format_mplane *pix, const struct msr_fmt *f)
+{
+	u32 w = ALIGN(clamp_t(u32, pix->width, MSR_MIN_SIZE, MSR_MAX_SIZE), 2);
+	u32 h = ALIGN(clamp_t(u32, pix->height, MSR_MIN_SIZE, MSR_MAX_SIZE), 2);
+	u32 bpl = ALIGN(w, MSR_PITCH_ALIGN);
+
+	memset(pix->reserved, 0, sizeof(pix->reserved));
+	memset(pix->plane_fmt[0].reserved, 0, sizeof(pix->plane_fmt[0].reserved));
+	pix->width = w;
+	pix->height = h;
+	pix->pixelformat = f->fourcc;
+	pix->field = V4L2_FIELD_NONE;
+	pix->num_planes = 1;
+	pix->flags = 0;
+	pix->plane_fmt[0].bytesperline = bpl;
+	pix->plane_fmt[0].sizeimage = bpl * h + msr_pitch_c(f, bpl) * (h / f->vsub);
+}
+
+/* a crop rectangle inside the source, that scales to the destination */
+static void msr_adjust_crop(struct msr_ctx *ctx, struct v4l2_rect *r)
+{
+	u32 sw = ctx->out_fmt.width, sh = ctx->out_fmt.height;
+	u32 dw = ctx->cap_fmt.width, dh = ctx->cap_fmt.height;
+	u32 w, h;
+
+	w = clamp_t(u32, ALIGN(r->width, 2), MSR_MIN_SIZE, sw);
+	h = clamp_t(u32, ALIGN(r->height, 2), MSR_MIN_SIZE, sh);
+	w = clamp_t(u32, w, DIV_ROUND_UP(dw, MSR_MAX_RATIO), dw * MSR_MAX_RATIO);
+	h = clamp_t(u32, h, DIV_ROUND_UP(dh, MSR_MAX_RATIO), dh * MSR_MAX_RATIO);
+	w = min(ALIGN(w, 2), sw);
+	h = min(ALIGN(h, 2), sh);
+	r->left = clamp_t(s32, r->left, 0, sw - w) & ~1;
+	r->top = clamp_t(s32, r->top, 0, sh - h) & ~1;
+	r->width = w;
+	r->height = h;
+}
+
+/* ---- the block ---- */
+
+/* the soft reset and the two writes iOS follows it with */
+static void msr_reset(struct msr_dev *msr)
+{
+	msr_w(msr, MSR_RESET, 1);
+	msr_w(msr, MSR_RESET, 0);
+	msr_w(msr, MSR_INIT_C00, 0x3ff);
+	msr_w(msr, MSR_INIT_A0, 1);
+}
+
+static void msr_program_surface(struct msr_dev *msr, u32 base, const struct msr_fmt *f,
+				u32 bpl, u32 addr_y, u32 addr_c, u32 w, u32 h)
+{
+	msr_w(msr, base + MSR_PL_FORMAT, f->code);
+	msr_w(msr, base + MSR_PL_ADDR_Y, addr_y);
+	msr_w(msr, base + MSR_PL_ADDR_C, addr_c);
+	msr_w(msr, base + MSR_PL_PITCH_Y, bpl);
+	msr_w(msr, base + MSR_PL_PITCH_C, msr_pitch_c(f, bpl));
+	msr_w(msr, base + MSR_PL_OFFSET_Y, 0);
+	msr_w(msr, base + MSR_PL_OFFSET_C, 0);
+	msr_w(msr, base + MSR_PL_RANGE, BIT(31));
+	msr_w(msr, base + MSR_PL_SIZE,
+	      FIELD_PREP(MSR_PL_SIZE_W, w) | FIELD_PREP(MSR_PL_SIZE_H, h));
+}
+
+/* source/destination in 3.19 */
+static u32 msr_step(u32 src, u32 dst)
+{
+	return div_u64((u64)src << MSR_STEP_FRAC, dst);
+}
+
+/* iOS's choice: the first filter set made for this ratio or a larger one */
+static unsigned int msr_filter_set(u32 step)
+{
+	unsigned int i;
+
+	for (i = 0; i < MSR_FILTER_SETS - 1; i++)
+		if (step <= msr_filter_max_ratio[i])
+			break;
+	return i;
+}
+
+/*
+ * The phase of the first output sample. With centres aligned, the first
+ * output pixel's centre lies (step - 1) / 2 input pixels past the first input
+ * pixel's; the register takes less than one pixel, which covers steps up to
+ * 3, and larger steps keep the largest phase it takes.
+ */
+static u32 msr_init_phase(u32 step)
+{
+	s32 init;
+
+	if (!center)
+		return 0;
+	/* (step - 1) / 2 in 3.19 is step - 1 in 1.20 */
+	init = (s32)step - MSR_STEP_ONE;
+	init = clamp_t(s32, init, -(s32)MSR_INIT_ONE, (s32)MSR_INIT_ONE - 1);
+	return (u32)init & MSR_INIT_MASK;
+}
+
+static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
+			       u32 src, u32 dst, u8 src_sub, u8 dst_sub)
+{
+	u32 step_y = msr_step(src, dst);
+	u32 step_c = msr_step(src / src_sub, dst / dst_sub);
+	const s16 *fy, *fc;
+	unsigned int pad = (taps - MSR_FILTER_TAPS) / 2;
+	unsigned int t, p;
+	u32 reg = base + MSR_SC_FILTER;
+
+	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE) {
+		msr_w(msr, base + MSR_SC_ENABLE, 0);
+		return;
+	}
+
+	fy = msr_filters[msr_filter_set(step_y)];
+	fc = msr_filters[msr_filter_set(step_c)];
+	for (t = 0; t < taps; t++) {
+		for (p = 0; p < MSR_FILTER_PHASES; p++, reg += 4) {
+			u32 v = 0;
+
+			if (t >= pad && t < pad + MSR_FILTER_TAPS) {
+				unsigned int i = (t - pad) * MSR_FILTER_PHASES + p;
+
+				v = (u16)fc[i] << 16 | (u16)fy[i];
+			}
+			msr_w(msr, reg, v);
+		}
+	}
+	msr_w(msr, base + MSR_SC_INIT_Y, msr_init_phase(step_y));
+	msr_w(msr, base + MSR_SC_INIT_C, msr_init_phase(step_c));
+	msr_w(msr, base + MSR_SC_STEP_Y, step_y << 1);
+	msr_w(msr, base + MSR_SC_STEP_C, step_c << 1);
+	msr_w(msr, base + MSR_SC_ENABLE, 1);
+}
+
+static void msr_run_frame(struct msr_ctx *ctx, struct vb2_v4l2_buffer *src,
+			  struct vb2_v4l2_buffer *dst)
+{
+	struct msr_dev *msr = ctx->msr;
+	const struct msr_fmt *sf = ctx->src, *df = ctx->dst;
+	const struct v4l2_rect *c = &ctx->crop;
+	u32 sbpl = ctx->out_fmt.plane_fmt[0].bytesperline;
+	u32 dbpl = ctx->cap_fmt.plane_fmt[0].bytesperline;
+	u32 dw = ctx->cap_fmt.width, dh = ctx->cap_fmt.height;
+	dma_addr_t s = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
+	dma_addr_t d = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
+	dma_addr_t sc = s + sbpl * ctx->out_fmt.height;
+	dma_addr_t dc = d + dbpl * dh;
+
+	/* the crop moves the plane addresses: left and top are even */
+	s += c->top * sbpl + c->left;
+	sc += c->top / sf->vsub * msr_pitch_c(sf, sbpl) + c->left / sf->hsub * 2;
+
+	msr_program_surface(msr, MSR_SRC, sf, sbpl, s, sc, c->width, c->height);
+	msr_program_surface(msr, MSR_DST, df, dbpl, d, dc, dw, dh);
+	msr_w(msr, MSR_ROTATION, 0);
+	msr_w(msr, MSR_CSC_CTRL, 0);
+	msr_w(msr, MSR_DITHER_CTRL, 0);
+	msr_w(msr, MSR_ALPHA, 0x3ff);
+	msr_w(msr, MSR_DMA_CFG, 0xe0);
+	msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, c->height, dh, sf->vsub, df->vsub);
+	msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, c->width, dw, sf->hsub, df->hsub);
+
+	msr_w(msr, MSR_IRQ_STATUS, MSR_IRQ_ALL);
+	msr_w(msr, MSR_IRQ_EN, MSR_IRQ_ALL);
+	msr_w(msr, MSR_UPDATE_MASK, 0xfffffffe);
+	WRITE_ONCE(msr->armed, true);
+	msr->started = ktime_get();
+	/* the buffers' and the registers' writes before the start */
+	writel(1, msr->regs + MSR_START);
+}
+
+/* ---- jobs ---- */
+
+static void msr_job_end(struct msr_dev *msr, bool ok, bool powered)
+{
+	struct msr_ctx *ctx = msr->cur;
+	struct vb2_v4l2_buffer *src, *dst;
+	enum vb2_buffer_state state = ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR;
+
+	if (!ctx)
+		return;
+	msr->cur = NULL;
+	if (powered) {
+		msr_reset(msr);
+		pm_runtime_mark_last_busy(msr->dev);
+		pm_runtime_put_autosuspend(msr->dev);
+	}
+	src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	if (src && dst)
+		v4l2_m2m_buf_copy_metadata(src, dst);
+	if (src) {
+		src->sequence = ctx->osequence++;
+		v4l2_m2m_buf_done(src, state);
+	}
+	if (dst) {
+		dst->sequence = ctx->csequence++;
+		vb2_set_plane_payload(&dst->vb2_buf, 0, msr_raw_size(&ctx->cap_fmt, ctx->dst));
+		v4l2_m2m_buf_done(dst, state);
+	}
+	v4l2_m2m_job_finish(msr->m2m, ctx->fh.m2m_ctx);
+}
+
+static void msr_device_run(void *priv)
+{
+	struct msr_ctx *ctx = priv;
+	struct msr_dev *msr = ctx->msr;
+	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+
+	msr->cur = ctx;
+	msr->irq_status = 0;
+	/* a format or crop set while the other queue streamed can be out of range */
+	if (!msr_ratio_ok(ctx->crop.width, ctx->cap_fmt.width) ||
+	    !msr_ratio_ok(ctx->crop.height, ctx->cap_fmt.height)) {
+		dev_dbg(msr->dev, "cannot scale %ux%u to %ux%u\n", ctx->crop.width,
+			ctx->crop.height, ctx->cap_fmt.width, ctx->cap_fmt.height);
+		msr_job_end(msr, false, false);
+		return;
+	}
+	if (pm_runtime_resume_and_get(msr->dev)) {
+		msr_job_end(msr, false, false);
+		return;
+	}
+	msr_reset(msr);
+	msr_run_frame(ctx, src, dst);
+	schedule_delayed_work(&msr->watchdog, msecs_to_jiffies(MSR_TIMEOUT_MS));
+}
+
+static irqreturn_t msr_irq(int irq, void *data)
+{
+	struct msr_dev *msr = data;
+	u32 status = msr_r(msr, MSR_IRQ_STATUS);
+
 	if (!status)
 		return IRQ_NONE;
-
-	msr_write(msr, MSR_IRQ_EN, 0);
-	msr_write(msr, MSR_IRQ_STATUS, status);
+	msr_w(msr, MSR_IRQ_EN, 0);
+	msr_w(msr, MSR_IRQ_STATUS, status);
+	if (!READ_ONCE(msr->armed))
+		return IRQ_HANDLED;
+	WRITE_ONCE(msr->armed, false);
 	msr->irq_status = status;
-	complete(&msr->done);
+	return IRQ_WAKE_THREAD;
+}
 
+static irqreturn_t msr_irq_thread(int irq, void *data)
+{
+	struct msr_dev *msr = data;
+	u32 st = msr->irq_status;
+	bool ok = (st & MSR_IRQ_DONE) && !(st & MSR_IRQ_ERRORS);
+	struct msr_ctx *ctx = msr->cur;
+
+	cancel_delayed_work(&msr->watchdog);
+	if (!ctx)
+		return IRQ_HANDLED;
+	if (ok)
+		dev_dbg(msr->dev, "%ux%u %p4cc -> %ux%u %p4cc: %lld us\n",
+			ctx->crop.width, ctx->crop.height, &ctx->src->fourcc,
+			ctx->cap_fmt.width, ctx->cap_fmt.height, &ctx->dst->fourcc,
+			ktime_us_delta(ktime_get(), msr->started));
+	else
+		dev_warn_ratelimited(msr->dev, "frame failed: irq status %#x, debug %#x\n",
+				     st, msr_r(msr, MSR_DEBUG_STATUS));
+	msr_job_end(msr, ok, true);
 	return IRQ_HANDLED;
 }
 
-/* The soft reset and the two writes iOS follows it with */
-static void apple_msr_reset(struct apple_msr *msr)
+/* a frame takes milliseconds; the block has no timeout of its own */
+static void msr_watchdog(struct work_struct *work)
 {
-	msr_write(msr, MSR_RESET, 1);
-	msr_write(msr, MSR_RESET, 0);
-	msr_write(msr, MSR_INIT_C00, 0x3ff);
-	msr_write(msr, MSR_INIT_A0, 1);
-}
+	struct msr_dev *msr = container_of(work, struct msr_dev, watchdog.work);
 
-static int apple_msr_get(struct apple_msr *msr)
-{
-	return pm_runtime_resume_and_get(msr->dev);
-}
-
-static void apple_msr_put(struct apple_msr *msr)
-{
-	pm_runtime_put_autosuspend(msr->dev);
-}
-
-static int apple_msr_info_show(struct seq_file *s, void *unused)
-{
-	struct apple_msr *msr = s->private;
-	int ret;
-
-	mutex_lock(&msr->lock);
-	ret = apple_msr_get(msr);
-	if (ret)
-		goto out;
-
-	msr_write(msr, MSR_VERSION, 1);
-	msr_write(msr, MSR_VERSION, 0);
-	seq_printf(s, "version     %#010x\n", msr_read(msr, MSR_VERSION));
-	seq_printf(s, "status      %#010x\n", msr_read(msr, MSR_STATUS));
-	seq_printf(s, "state       %#010x\n", msr_read(msr, MSR_STATE));
-	seq_printf(s, "irq_en      %#010x\n", msr_read(msr, MSR_IRQ_EN));
-	seq_printf(s, "irq_status  %#010x\n", msr_read(msr, MSR_IRQ_STATUS));
-	seq_printf(s, "frames      %#010x\n", msr_read(msr, MSR_FRAME_COUNT));
-	seq_printf(s, "debug       %#010x\n", msr_read(msr, MSR_DEBUG_STATUS));
-
-	apple_msr_put(msr);
-out:
-	mutex_unlock(&msr->lock);
-	return ret;
-}
-DEFINE_SHOW_ATTRIBUTE(apple_msr_info);
-
-static int apple_msr_regs_show(struct seq_file *s, void *unused)
-{
-	struct apple_msr *msr = s->private;
-	unsigned int i;
-	u32 reg;
-	int ret;
-
-	mutex_lock(&msr->lock);
-	ret = apple_msr_get(msr);
-	if (ret)
-		goto out;
-
-	for (i = 0; i < ARRAY_SIZE(msr_dump_ranges); i++) {
-		for (reg = msr_dump_ranges[i][0]; reg <= msr_dump_ranges[i][1];
-		     reg += 4) {
-			if (!(reg & 0xf))
-				seq_printf(s, "%s%04x:", reg == msr_dump_ranges[i][0] ? "" : "\n",
-					   reg);
-			else if (reg == msr_dump_ranges[i][0])
-				seq_printf(s, "%04x:%*s", reg & ~0xf, (reg & 0xf) / 4 * 9, "");
-			seq_printf(s, " %08x", msr_read(msr, reg));
-		}
-		seq_puts(s, "\n");
+	disable_irq(msr->irq); /* and wait for a handler that runs */
+	/* a late run for a frame that ended, while the next one runs */
+	if (ktime_ms_delta(ktime_get(), msr->started) < MSR_TIMEOUT_MS) {
+		enable_irq(msr->irq);
+		return;
 	}
-
-	apple_msr_put(msr);
-out:
-	mutex_unlock(&msr->lock);
-	return ret;
-}
-DEFINE_SHOW_ATTRIBUTE(apple_msr_regs);
-
-static ssize_t apple_msr_reset_write(struct file *file, const char __user *buf,
-				     size_t count, loff_t *ppos)
-{
-	struct apple_msr *msr = file->private_data;
-	int ret;
-
-	mutex_lock(&msr->lock);
-	ret = apple_msr_get(msr);
-	if (!ret) {
-		apple_msr_reset(msr);
-		dev_info(msr->dev, "reset, frame count %u\n",
-			 msr_read(msr, MSR_FRAME_COUNT));
-		apple_msr_put(msr);
+	WRITE_ONCE(msr->armed, false);
+	if (msr->cur) {
+		dev_err(msr->dev, "frame timed out: irq status %#x, debug %#x\n",
+			msr_r(msr, MSR_IRQ_STATUS), msr_r(msr, MSR_DEBUG_STATUS));
+		msr_w(msr, MSR_IRQ_EN, 0);
+		msr_job_end(msr, false, true);
 	}
-	mutex_unlock(&msr->lock);
-
-	return ret ? ret : count;
+	enable_irq(msr->irq);
 }
 
-static const struct file_operations apple_msr_reset_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = apple_msr_reset_write,
+/* ---- queues ---- */
+
+static int msr_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned int *nplanes,
+			   unsigned int sizes[], struct device *alloc_devs[])
+{
+	struct msr_ctx *ctx = vb2_get_drv_priv(vq);
+	struct v4l2_pix_format_mplane *pix = V4L2_TYPE_IS_OUTPUT(vq->type) ?
+					     &ctx->out_fmt : &ctx->cap_fmt;
+
+	if (*nplanes)
+		return *nplanes == 1 && sizes[0] >= pix->plane_fmt[0].sizeimage ? 0 : -EINVAL;
+	*nplanes = 1;
+	sizes[0] = pix->plane_fmt[0].sizeimage;
+	return 0;
+}
+
+static int msr_buf_out_validate(struct vb2_buffer *vb)
+{
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+
+	if (vbuf->field == V4L2_FIELD_ANY)
+		vbuf->field = V4L2_FIELD_NONE;
+	return vbuf->field == V4L2_FIELD_NONE ? 0 : -EINVAL;
+}
+
+static int msr_buf_prepare(struct vb2_buffer *vb)
+{
+	struct msr_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	bool out = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type);
+
+	if (out)
+		return vb2_plane_size(vb, 0) < msr_raw_size(&ctx->out_fmt, ctx->src) ? -EINVAL : 0;
+	return vb2_plane_size(vb, 0) < msr_raw_size(&ctx->cap_fmt, ctx->dst) ? -EINVAL : 0;
+}
+
+static void msr_buf_queue(struct vb2_buffer *vb)
+{
+	struct msr_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
+}
+
+static int msr_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct msr_ctx *ctx = vb2_get_drv_priv(q);
+
+	if (V4L2_TYPE_IS_OUTPUT(q->type))
+		ctx->osequence = 0;
+	else
+		ctx->csequence = 0;
+	return 0;
+}
+
+static void msr_stop_streaming(struct vb2_queue *q)
+{
+	struct msr_ctx *ctx = vb2_get_drv_priv(q);
+	struct vb2_v4l2_buffer *vb;
+
+	for (;;) {
+		vb = V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)
+						   : v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		if (!vb)
+			break;
+		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+	}
+}
+
+static const struct vb2_ops msr_qops = {
+	.queue_setup = msr_queue_setup,
+	.buf_out_validate = msr_buf_out_validate,
+	.buf_prepare = msr_buf_prepare,
+	.buf_queue = msr_buf_queue,
+	.start_streaming = msr_start_streaming,
+	.stop_streaming = msr_stop_streaming,
 };
 
-struct msr_surface {
-	u32 width, height, pitch;
-	size_t size;
-	void *cpu;
-	dma_addr_t iova;
-};
-
-static int msr_surface_alloc(struct apple_msr *msr, struct msr_surface *surf,
-			     u32 width, u32 height)
+static int msr_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
 {
-	surf->width = width;
-	surf->height = height;
-	surf->pitch = ALIGN(width, 64);
-	/*
-	 * Room for a chroma plane of full height, so that the 4:2:2 and other
-	 * format codes tried with fmt_code stay inside the buffer.
-	 */
-	surf->size = surf->pitch * height * 2;
-	surf->cpu = dma_alloc_coherent(msr->dev, surf->size, &surf->iova,
-				       GFP_KERNEL);
-	return surf->cpu ? 0 : -ENOMEM;
-}
-
-static void msr_surface_free(struct apple_msr *msr, struct msr_surface *surf)
-{
-	if (surf->cpu)
-		dma_free_coherent(msr->dev, surf->size, surf->cpu, surf->iova);
-}
-
-static void msr_program_surface(struct apple_msr *msr, u32 base,
-				const struct msr_surface *surf)
-{
-	u32 chroma = surf->iova + surf->pitch * surf->height;
-
-	msr_write(msr, base + MSR_PL_FORMAT, fmt_code & 0x3f);
-	msr_write(msr, base + MSR_PL_ADDR_Y, surf->iova);
-	msr_write(msr, base + MSR_PL_ADDR_C, chroma);
-	msr_write(msr, base + MSR_PL_PITCH_Y, surf->pitch);
-	msr_write(msr, base + MSR_PL_PITCH_C, surf->pitch);
-	msr_write(msr, base + MSR_PL_OFFSET_Y, 0);
-	msr_write(msr, base + MSR_PL_OFFSET_C, 0);
-	msr_write(msr, base + MSR_PL_RANGE, BIT(31));
-	msr_write(msr, base + MSR_PL_SIZE,
-		  FIELD_PREP(MSR_PL_SIZE_W, surf->width) |
-		  FIELD_PREP(MSR_PL_SIZE_H, surf->height));
-}
-
-static u32 msr_step(u32 in, u32 out)
-{
-	return (u32)(((u64)in << MSR_STEP_FRAC) / out) << 1;
-}
-
-static void msr_fill_source(struct msr_surface *src)
-{
-	u8 *p = src->cpu;
-	u32 x, y;
-
-	for (y = 0; y < src->height; y++)
-		for (x = 0; x < src->width; x++)
-			p[y * src->pitch + x] = (x + 3 * y) & 0xff;
-
-	p += src->pitch * src->height;
-	for (y = 0; y < src->height / 2; y++)
-		for (x = 0; x < src->width; x += 2) {
-			p[y * src->pitch + x] = 0x40 + ((x / 2 + y) & 0x7f);
-			p[y * src->pitch + x + 1] = 0xc0 - ((x / 2 + y) & 0x7f);
-		}
-}
-
-/* Count the bytes of the visible area that differ, report the first one */
-static u32 msr_compare(const struct msr_surface *a, const struct msr_surface *b,
-		       u32 *first)
-{
-	const u8 *pa = a->cpu, *pb = b->cpu;
-	u32 rows = a->height + a->height / 2;
-	u32 x, y, bad = 0;
-
-	*first = U32_MAX;
-	for (y = 0; y < rows; y++)
-		for (x = 0; x < a->width; x++)
-			if (pa[y * a->pitch + x] != pb[y * b->pitch + x]) {
-				if (!bad)
-					*first = y << 16 | x;
-				bad++;
-			}
-	return bad;
-}
-
-static u32 msr_count_untouched(const struct msr_surface *s, u8 fill)
-{
-	const u8 *p = s->cpu;
-	u32 rows = s->height + s->height / 2;
-	u32 x, y, n = 0;
-
-	for (y = 0; y < rows; y++)
-		for (x = 0; x < s->width; x++)
-			n += p[y * s->pitch + x] == fill;
-	return n;
-}
-
-static int apple_msr_run(struct apple_msr *msr, u32 sw, u32 sh, u32 dw, u32 dh)
-{
-	struct msr_surface src = {}, dst = {};
-	bool scale = sw != dw || sh != dh;
-	unsigned long left;
-	u32 bad = 0, first = U32_MAX, untouched, below = 0, i;
-	const u8 *tail;
+	struct msr_ctx *ctx = priv;
 	int ret;
 
-	ret = msr_surface_alloc(msr, &src, sw, sh);
-	if (!ret)
-		ret = msr_surface_alloc(msr, &dst, dw, dh);
+	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->io_modes = VB2_MMAP | VB2_DMABUF;
+	src->drv_priv = ctx;
+	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src->ops = &msr_qops;
+	src->mem_ops = &vb2_dma_contig_memops;
+	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	src->lock = &ctx->msr->lock;
+	src->dev = ctx->msr->dev;
+	ret = vb2_queue_init(src);
 	if (ret)
-		goto free;
+		return ret;
+	dst->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->io_modes = VB2_MMAP | VB2_DMABUF;
+	dst->drv_priv = ctx;
+	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	dst->ops = &msr_qops;
+	dst->mem_ops = &vb2_dma_contig_memops;
+	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	dst->lock = &ctx->msr->lock;
+	dst->dev = ctx->msr->dev;
+	return vb2_queue_init(dst);
+}
 
-	msr_fill_source(&src);
-	memset(dst.cpu, 0x5a, dst.size);
-	/* the buffers are coherent; make sure the CPU writes are out */
-	wmb();
+/* ---- ioctls ---- */
 
-	ret = apple_msr_get(msr);
-	if (ret)
-		goto free;
+static int msr_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
+{
+	struct msr_ctx *ctx = file_to_ctx(file);
 
-	apple_msr_reset(msr);
-	reinit_completion(&msr->done);
-	msr->irq_status = 0;
+	strscpy(cap->driver, MSR_NAME, sizeof(cap->driver));
+	strscpy(cap->card, "Apple S8000 M2 scaler", sizeof(cap->card));
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", dev_name(ctx->msr->dev));
+	return 0;
+}
 
-	msr_program_surface(msr, MSR_SRC, &src);
-	msr_program_surface(msr, MSR_DST, &dst);
-	msr_write(msr, MSR_ROTATION, 0);
-	msr_write(msr, MSR_CSC_CTRL, 0);
-	msr_write(msr, MSR_DITHER_CTRL, 0);
-	msr_write(msr, MSR_ALPHA, 0x3ff);
-	msr_write(msr, MSR_DMA_CFG, 0xe0);
+static int msr_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+{
+	if (f->index >= ARRAY_SIZE(msr_formats))
+		return -EINVAL;
+	f->pixelformat = msr_formats[f->index].fourcc;
+	return 0;
+}
 
-	if (scale) {
-		msr_write(msr, MSR_SCALE0 + MSR_SCALE_STEP_A, msr_step(sh, dh));
-		msr_write(msr, MSR_SCALE0 + MSR_SCALE_STEP_B, msr_step(sh, dh));
-		msr_write(msr, MSR_SCALE0 + MSR_SCALE_EN, 1);
-		msr_write(msr, MSR_SCALE1 + MSR_SCALE_STEP_A, msr_step(sw, dw));
-		msr_write(msr, MSR_SCALE1 + MSR_SCALE_STEP_B, msr_step(sw, dw));
-		msr_write(msr, MSR_SCALE1 + MSR_SCALE_EN, 1);
+static int msr_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
+{
+	if (fs->index || !msr_find_fmt(fs->pixel_format))
+		return -EINVAL;
+	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	fs->stepwise = (struct v4l2_frmsize_stepwise){
+		MSR_MIN_SIZE, MSR_MAX_SIZE, 2, MSR_MIN_SIZE, MSR_MAX_SIZE, 2
+	};
+	return 0;
+}
+
+static int msr_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct msr_ctx *ctx = file_to_ctx(file);
+
+	f->fmt.pix_mp = V4L2_TYPE_IS_OUTPUT(f->type) ? ctx->out_fmt : ctx->cap_fmt;
+	return 0;
+}
+
+static const struct msr_fmt *msr_try(struct msr_ctx *ctx, struct v4l2_format *f)
+{
+	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	const struct msr_fmt *fmt = msr_find_fmt(pix->pixelformat);
+
+	if (!fmt)
+		fmt = &msr_formats[0];
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		msr_fill(pix, fmt);
+		msr_colorimetry(pix);
 	} else {
-		msr_write(msr, MSR_SCALE0 + MSR_SCALE_EN, 0);
-		msr_write(msr, MSR_SCALE1 + MSR_SCALE_EN, 0);
+		/* a size the source crop scales to */
+		pix->width = clamp_t(u32, pix->width, msr_dst_min(ctx->crop.width),
+				     msr_dst_max(ctx->crop.width));
+		pix->height = clamp_t(u32, pix->height, msr_dst_min(ctx->crop.height),
+				      msr_dst_max(ctx->crop.height));
+		msr_fill(pix, fmt);
+		msr_copy_colorimetry(pix, &ctx->out_fmt);
 	}
-
-	msr_write(msr, MSR_IRQ_EN, MSR_IRQ_ALL);
-	msr_write(msr, MSR_UPDATE_MASK, 0xfffffffe);
-	msr_write(msr, MSR_START, 1);
-
-	left = wait_for_completion_timeout(&msr->done,
-					   msecs_to_jiffies(MSR_TIMEOUT_MS));
-	/* order the buffer reads after the completion */
-	rmb();
-
-	if (!left) {
-		snprintf(msr->result, sizeof(msr->result),
-			 "timeout: irq_status %#x status %#x state %#x frames %u debug %#x\n",
-			 msr_read(msr, MSR_IRQ_STATUS), msr_read(msr, MSR_STATUS),
-			 msr_read(msr, MSR_STATE), msr_read(msr, MSR_FRAME_COUNT),
-			 msr_read(msr, MSR_DEBUG_STATUS));
-		msr_write(msr, MSR_IRQ_EN, 0);
-		apple_msr_reset(msr);
-		ret = -ETIMEDOUT;
-		goto put;
-	}
-
-	untouched = msr_count_untouched(&dst, 0x5a);
-	/* bytes written below the NV12 chroma rows: a 4:2:2 or larger layout */
-	tail = (const u8 *)dst.cpu + dst.pitch * (dh + dh / 2);
-	for (i = 0; i < dst.pitch * (dh - dh / 2); i++)
-		below += tail[i] != 0x5a;
-	if (!scale)
-		bad = msr_compare(&src, &dst, &first);
-
-	snprintf(msr->result, sizeof(msr->result),
-		 "%ux%u -> %ux%u fmt %#x: irq_status %#x frames %u debug %#x, %u bytes left at fill, %u differ (first at y %u x %u), %u written below the NV12 chroma\n",
-		 sw, sh, dw, dh, fmt_code, msr->irq_status,
-		 msr_read(msr, MSR_FRAME_COUNT), msr_read(msr, MSR_DEBUG_STATUS),
-		 untouched, bad, first >> 16, first & 0xffff, below);
-	if (!(msr->irq_status & MSR_IRQ_DONE) || bad)
-		ret = -EIO;
-
-put:
-	dev_info(msr->dev, "%s", msr->result);
-	apple_msr_put(msr);
-free:
-	msr_surface_free(msr, &dst);
-	msr_surface_free(msr, &src);
-	return ret;
+	return fmt;
 }
 
-static ssize_t apple_msr_frame_write(struct file *file, const char __user *ubuf,
-				     size_t count, loff_t *ppos)
+static int msr_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
-	struct apple_msr *msr = file->private_data;
-	u32 sw, sh, dw, dh;
-	char buf[64];
-	int n, ret;
+	msr_try(file_to_ctx(file), f);
+	return 0;
+}
 
-	if (count >= sizeof(buf))
+static int msr_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct msr_ctx *ctx = file_to_ctx(file);
+	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
+	struct vb2_queue *cap_vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+	const struct msr_fmt *fmt;
+
+	if (vb2_is_busy(vq))
+		return -EBUSY;
+	fmt = msr_try(ctx, f);
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		ctx->out_fmt = f->fmt.pix_mp;
+		ctx->src = fmt;
+		ctx->crop = (struct v4l2_rect){ 0, 0, ctx->out_fmt.width, ctx->out_fmt.height };
+		msr_copy_colorimetry(&ctx->cap_fmt, &ctx->out_fmt);
+		/* the destination follows into the range the new source scales to */
+		if (!vb2_is_busy(cap_vq)) {
+			struct v4l2_format cf = {
+				.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+				.fmt.pix_mp = ctx->cap_fmt,
+			};
+
+			msr_try(ctx, &cf);
+			ctx->cap_fmt = cf.fmt.pix_mp;
+		}
+	} else {
+		ctx->cap_fmt = f->fmt.pix_mp;
+		ctx->dst = fmt;
+	}
+	return 0;
+}
+
+static int msr_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
+{
+	struct msr_ctx *ctx = file_to_ctx(file);
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-
-	n = sscanf(buf, "%u %u %u %u", &sw, &sh, &dw, &dh);
-	if (n == 2) {
-		dw = sw;
-		dh = sh;
-	} else if (n != 4) {
+	switch (s->target) {
+	case V4L2_SEL_TGT_CROP:
+		s->r = ctx->crop;
+		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		s->r = (struct v4l2_rect){ 0, 0, ctx->out_fmt.width, ctx->out_fmt.height };
+		return 0;
+	default:
 		return -EINVAL;
 	}
-	if (sw < 16 || sh < 16 || dw < 16 || dh < 16 || sw > 4096 ||
-	    sh > 4096 || dw > 4096 || dh > 4096 || (sw | sh | dw | dh) & 1)
-		return -EINVAL;
-
-	mutex_lock(&msr->lock);
-	ret = apple_msr_run(msr, sw, sh, dw, dh);
-	mutex_unlock(&msr->lock);
-
-	return ret ? ret : count;
 }
 
-static ssize_t apple_msr_frame_read(struct file *file, char __user *ubuf,
-				    size_t count, loff_t *ppos)
+static int msr_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
 {
-	struct apple_msr *msr = file->private_data;
+	struct msr_ctx *ctx = file_to_ctx(file);
 
-	return simple_read_from_buffer(ubuf, count, ppos, msr->result,
-				       strnlen(msr->result, sizeof(msr->result)));
+	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT || s->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+	msr_adjust_crop(ctx, &s->r);
+	ctx->crop = s->r;
+	return 0;
 }
 
-static const struct file_operations apple_msr_frame_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = apple_msr_frame_read,
-	.write = apple_msr_frame_write,
+static const struct v4l2_ioctl_ops msr_ioctl_ops = {
+	.vidioc_querycap = msr_querycap,
+	.vidioc_enum_fmt_vid_cap = msr_enum_fmt,
+	.vidioc_enum_fmt_vid_out = msr_enum_fmt,
+	.vidioc_enum_framesizes = msr_enum_framesizes,
+	.vidioc_g_fmt_vid_cap_mplane = msr_g_fmt,
+	.vidioc_g_fmt_vid_out_mplane = msr_g_fmt,
+	.vidioc_try_fmt_vid_cap_mplane = msr_try_fmt,
+	.vidioc_try_fmt_vid_out_mplane = msr_try_fmt,
+	.vidioc_s_fmt_vid_cap_mplane = msr_s_fmt,
+	.vidioc_s_fmt_vid_out_mplane = msr_s_fmt,
+	.vidioc_g_selection = msr_g_selection,
+	.vidioc_s_selection = msr_s_selection,
+	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
+	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
+	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
+	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
+	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
+	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
+	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
+	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
+	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
 };
 
-static int apple_msr_probe(struct platform_device *pdev)
+/* ---- files ---- */
+
+static const struct v4l2_m2m_ops msr_m2m_ops = {
+	.device_run = msr_device_run,
+};
+
+static int msr_open(struct file *file)
+{
+	struct msr_dev *msr = video_drvdata(file);
+	struct msr_ctx *ctx;
+	int ret;
+
+	ctx = kzalloc_obj(*ctx);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->msr = msr;
+	v4l2_fh_init(&ctx->fh, video_devdata(file));
+	ctx->src = &msr_formats[0];
+	ctx->dst = &msr_formats[0];
+	ctx->out_fmt.width = 640;
+	ctx->out_fmt.height = 480;
+	msr_fill(&ctx->out_fmt, ctx->src);
+	msr_colorimetry(&ctx->out_fmt);
+	ctx->cap_fmt = ctx->out_fmt;
+	ctx->crop = (struct v4l2_rect){ 0, 0, 640, 480 };
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(msr->m2m, ctx, msr_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		v4l2_fh_exit(&ctx->fh);
+		kfree(ctx);
+		return ret;
+	}
+	v4l2_fh_add(&ctx->fh, file);
+	return 0;
+}
+
+static int msr_release(struct file *file)
+{
+	struct msr_ctx *ctx = file_to_ctx(file);
+	struct msr_dev *msr = ctx->msr;
+
+	mutex_lock(&msr->lock);
+	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+	mutex_unlock(&msr->lock);
+	v4l2_fh_del(&ctx->fh, file);
+	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx);
+	return 0;
+}
+
+static const struct v4l2_file_operations msr_fops = {
+	.owner = THIS_MODULE,
+	.open = msr_open,
+	.release = msr_release,
+	.poll = v4l2_m2m_fop_poll,
+	.unlocked_ioctl = video_ioctl2,
+	.mmap = v4l2_m2m_fop_mmap,
+};
+
+/* ---- device ---- */
+
+static int msr_runtime_resume(struct device *dev)
+{
+	return 0; /* each frame begins with a soft reset */
+}
+
+static int msr_runtime_suspend(struct device *dev)
+{
+	return 0;
+}
+
+static const struct dev_pm_ops msr_pm_ops = {
+	RUNTIME_PM_OPS(msr_runtime_suspend, msr_runtime_resume, NULL)
+};
+
+static int msr_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct apple_msr *msr;
+	struct msr_dev *msr;
+	u32 version;
 	int ret;
 
 	msr = devm_kzalloc(dev, sizeof(*msr), GFP_KERNEL);
 	if (!msr)
 		return -ENOMEM;
-
 	msr->dev = dev;
-	mutex_init(&msr->lock);
-	init_completion(&msr->done);
-	platform_set_drvdata(pdev, msr);
-
 	msr->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(msr->regs))
 		return PTR_ERR(msr->regs);
-
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
-
 	msr->irq = platform_get_irq(pdev, 0);
 	if (msr->irq < 0)
 		return msr->irq;
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	mutex_init(&msr->lock);
+	INIT_DELAYED_WORK(&msr->watchdog, msr_watchdog);
+	platform_set_drvdata(pdev, msr);
 
-	pm_runtime_set_autosuspend_delay(dev, 1000);
+	pm_runtime_set_autosuspend_delay(dev, 200);
 	pm_runtime_use_autosuspend(dev);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
-
-	ret = devm_request_irq(dev, msr->irq, apple_msr_irq, 0, dev_name(dev),
-			       msr);
+	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
 		return ret;
+	msr_w(msr, MSR_VERSION, 1);
+	msr_w(msr, MSR_VERSION, 0);
+	version = msr_r(msr, MSR_VERSION);
+	msr_reset(msr);
+	msr_w(msr, MSR_IRQ_EN, 0);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 
-	msr->debugfs = debugfs_create_dir(dev_name(dev), NULL);
-	debugfs_create_file("info", 0400, msr->debugfs, msr, &apple_msr_info_fops);
-	debugfs_create_file("regs", 0400, msr->debugfs, msr, &apple_msr_regs_fops);
-	debugfs_create_file("reset", 0200, msr->debugfs, msr, &apple_msr_reset_fops);
-	debugfs_create_file("frame", 0600, msr->debugfs, msr, &apple_msr_frame_fops);
+	ret = devm_request_threaded_irq(dev, msr->irq, msr_irq, msr_irq_thread, IRQF_ONESHOT,
+					dev_name(dev), msr);
+	if (ret)
+		return ret;
+	ret = v4l2_device_register(dev, &msr->v4l2_dev);
+	if (ret)
+		return ret;
+	msr->m2m = v4l2_m2m_init(&msr_m2m_ops);
+	if (IS_ERR(msr->m2m)) {
+		ret = PTR_ERR(msr->m2m);
+		goto err_v4l2;
+	}
 
-	dev_info(dev, "M2 scaler bring-up driver, debugfs %s\n", dev_name(dev));
+	msr->vdev.fops = &msr_fops;
+	msr->vdev.ioctl_ops = &msr_ioctl_ops;
+	msr->vdev.release = video_device_release_empty;
+	msr->vdev.lock = &msr->lock;
+	msr->vdev.v4l2_dev = &msr->v4l2_dev;
+	msr->vdev.vfl_dir = VFL_DIR_M2M;
+	msr->vdev.device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
+	strscpy(msr->vdev.name, MSR_NAME, sizeof(msr->vdev.name));
+	video_set_drvdata(&msr->vdev, msr);
+	ret = video_register_device(&msr->vdev, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto err_m2m;
+
+	dev_info(dev, "M2 scaler, version %#x: %s\n", version,
+		 video_device_node_name(&msr->vdev));
 	return 0;
+
+err_m2m:
+	v4l2_m2m_release(msr->m2m);
+err_v4l2:
+	v4l2_device_unregister(&msr->v4l2_dev);
+	return ret;
 }
 
-static void apple_msr_remove(struct platform_device *pdev)
+static void msr_remove(struct platform_device *pdev)
 {
-	struct apple_msr *msr = platform_get_drvdata(pdev);
+	struct msr_dev *msr = platform_get_drvdata(pdev);
 
-	debugfs_remove_recursive(msr->debugfs);
+	video_unregister_device(&msr->vdev);
+	cancel_delayed_work_sync(&msr->watchdog);
+	v4l2_m2m_release(msr->m2m);
+	v4l2_device_unregister(&msr->v4l2_dev);
 }
 
-static const struct of_device_id apple_msr_of_match[] = {
+static const struct of_device_id msr_of_match[] = {
 	{ .compatible = "apple,s8000-scaler" },
 	{}
 };
-MODULE_DEVICE_TABLE(of, apple_msr_of_match);
+MODULE_DEVICE_TABLE(of, msr_of_match);
 
-static struct platform_driver apple_msr_driver = {
+static struct platform_driver msr_driver = {
+	.probe = msr_probe,
+	.remove = msr_remove,
 	.driver = {
-		.name = "apple-msr",
-		.of_match_table = apple_msr_of_match,
+		.name = MSR_NAME,
+		.of_match_table = msr_of_match,
+		.pm = pm_ptr(&msr_pm_ops),
 	},
-	.probe = apple_msr_probe,
-	.remove = apple_msr_remove,
 };
-module_platform_driver(apple_msr_driver);
+module_platform_driver(msr_driver);
 
-MODULE_DESCRIPTION("Apple M2 scaler bring-up driver");
+MODULE_DESCRIPTION("Apple M2 scaler V4L2 mem2mem driver");
 MODULE_LICENSE("Dual MIT/GPL");
