@@ -1,16 +1,22 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
  * Tables the Apple M2 scaler driver computes its filters from, generated:
- * sinc(x) = sin(pi x) / (pi x) at x = i / 256 for 0 <= x <= 8, and a Kaiser window
- * (beta 4) at u = i / 256 for 0 <= u <= 1, both signed Q14, rounded to the
- * nearest; the window is 0 at u = 1.
+ * sinc(x) = sin(pi x) / (pi x) at x = i / 256 for 0 <= x <= 8, and a Kaiser
+ * window (beta 4) at u = i / 256 for 0 <= u <= 1, both signed Q14, rounded
+ * to the nearest; the window is 0 at u = 1.
  */
 
-#define MSR_SINC_RES		256
-#define MSR_SINC_LEN		2049
-#define MSR_WIN_RES		256
+#ifndef _APPLE_MSR_FILTERS_H
+#define _APPLE_MSR_FILTERS_H
 
-static const s16 msr_sinc[2049] = {
+#include <linux/types.h>
+
+#define MSR_SINC_RES		256
+#define MSR_SINC_LEN		(8 * MSR_SINC_RES + 1)
+#define MSR_WIN_RES		256
+#define MSR_WIN_LEN		(MSR_WIN_RES + 1)
+
+static const s16 msr_sinc[MSR_SINC_LEN] = {
 	16384, 16384, 16382, 16380, 16377, 16374, 16369, 16364, 16358, 16351, 16343, 16334,
 	16325, 16315, 16304, 16292, 16279, 16265, 16251, 16236, 16220, 16203, 16186, 16167,
 	16148, 16128, 16107, 16086, 16063, 16040, 16016, 15992, 15966, 15940, 15913, 15885,
@@ -184,7 +190,7 @@ static const s16 msr_sinc[2049] = {
 	-64, -56, -48, -40, -32, -24, -16, -8, 0,
 };
 
-static const s16 msr_window[257] = {
+static const s16 msr_window[MSR_WIN_LEN] = {
 	16384, 16384, 16382, 16380, 16377, 16373, 16368, 16363, 16356, 16349, 16341, 16332,
 	16322, 16311, 16300, 16287, 16274, 16260, 16245, 16229, 16212, 16194, 16176, 16157,
 	16137, 16116, 16094, 16072, 16048, 16024, 15999, 15973, 15946, 15919, 15891, 15862,
@@ -209,3 +215,4 @@ static const s16 msr_window[257] = {
 	1635, 1588, 1541, 1495, 0,
 };
 
+#endif /* _APPLE_MSR_FILTERS_H */
