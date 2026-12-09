@@ -197,3 +197,11 @@
 	apple,always-on;
 	apple,manual-pm;
 };
+
+&dart_jpeg {
+	status = "okay";
+};
+
+&jpeg {
+	status = "okay";
+};
