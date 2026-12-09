@@ -20,12 +20,23 @@ properties:
               - nxp,pn553
               - nxp,pn557
           - const: nxp,nxp-nci-i2c
+      - const: nxp,nxp-nci-uart
+      - items:
+          - enum:
+              - nxp,pn549
+          - const: nxp,nxp-nci-uart
 
   enable-gpios:
     description: Output GPIO pin used for enabling/disabling the controller
 
   firmware-gpios:
     description: Output GPIO pin used to enter firmware download mode
+
+  device-wakeup-gpios:
+    maxItems: 1
+    description:
+      Output GPIO pin that keeps the controller out of standby while the
+      host uses it (UART controllers)
 
   interrupts:
     maxItems: 1
@@ -36,10 +47,26 @@ properties:
 required:
   - compatible
   - enable-gpios
-  - interrupts
-  - reg
 
-additionalProperties: false
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: nxp,nxp-nci-uart
+    then:
+      $ref: /schemas/serial/serial-peripheral-props.yaml#
+      properties:
+        interrupts: false
+        reg: false
+    else:
+      properties:
+        device-wakeup-gpios: false
+      required:
+        - interrupts
+        - reg
+
+unevaluatedProperties: false
 
 examples:
   - |
@@ -60,5 +87,18 @@ examples:
 
             enable-gpios = <&gpio0 30 GPIO_ACTIVE_HIGH>;
             firmware-gpios = <&gpio0 31 GPIO_ACTIVE_HIGH>;
+        };
+    };
+
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    serial {
+        nfc {
+            compatible = "nxp,pn549", "nxp,nxp-nci-uart";
+
+            enable-gpios = <&pmu_gpio 15 GPIO_ACTIVE_HIGH>;
+            firmware-gpios = <&gpio 50 GPIO_ACTIVE_HIGH>;
+            device-wakeup-gpios = <&gpio 79 GPIO_ACTIVE_HIGH>;
         };
     };
