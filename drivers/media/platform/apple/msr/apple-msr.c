@@ -21,6 +21,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -334,6 +335,35 @@ static u32 msr_init_phase(u32 step)
 	return (u32)init & MSR_INIT_MASK;
 }
 
+/*
+ * Filter experiments: debugfs "filters" takes the words of both scalers as
+ * they go to the registers (vertical 9 x 32, then horizontal 15 x 32, each
+ * chroma << 16 | luma, tap-major), and every frame uses them instead of the
+ * built-in sets until anything shorter is written.
+ */
+static u32 msr_ovr[(MSR_TAPS_V + MSR_TAPS_H) * MSR_FILTER_PHASES];
+static bool msr_ovr_on;
+static struct dentry *msr_debugfs;
+
+static ssize_t msr_filters_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	if (count != sizeof(msr_ovr)) {
+		WRITE_ONCE(msr_ovr_on, false);
+		return count;
+	}
+	if (copy_from_user(msr_ovr, buf, count))
+		return -EFAULT;
+	WRITE_ONCE(msr_ovr_on, true);
+	return count;
+}
+
+static const struct file_operations msr_filters_fops = {
+	.owner = THIS_MODULE,
+	.write = msr_filters_write,
+	.llseek = noop_llseek,
+};
+
 static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
 			       u32 src, u32 dst, u8 src_sub, u8 dst_sub)
 {
@@ -355,6 +385,13 @@ static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
 		for (p = 0; p < MSR_FILTER_PHASES; p++, reg += 4) {
 			u32 v = 0;
 
+			if (READ_ONCE(msr_ovr_on)) {
+				unsigned int o = taps == MSR_TAPS_V ? 0 :
+						 MSR_TAPS_V * MSR_FILTER_PHASES;
+
+				msr_w(msr, reg, msr_ovr[o + t * MSR_FILTER_PHASES + p]);
+				continue;
+			}
 			if (t >= pad && t < pad + MSR_FILTER_TAPS) {
 				unsigned int i = (t - pad) * MSR_FILTER_PHASES + p;
 
@@ -878,6 +915,8 @@ static int msr_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	mutex_init(&msr->lock);
+	msr_debugfs = debugfs_create_dir("apple-msr", NULL);
+	debugfs_create_file("filters", 0200, msr_debugfs, NULL, &msr_filters_fops);
 	INIT_DELAYED_WORK(&msr->watchdog, msr_watchdog);
 	platform_set_drvdata(pdev, msr);
 
@@ -938,6 +977,7 @@ static void msr_remove(struct platform_device *pdev)
 {
 	struct msr_dev *msr = platform_get_drvdata(pdev);
 
+	debugfs_remove_recursive(msr_debugfs);
 	video_unregister_device(&msr->vdev);
 	cancel_delayed_work_sync(&msr->watchdog);
 	v4l2_m2m_release(msr->m2m);
