@@ -2,10 +2,12 @@
 /*
  * Apple A8 GPU (G4P): GPU MMU for the firmware heaps, and GPU buffers in them.
  *
- * Stock Rogue MMU, 4 KiB pages, 40-bit VA and PA (linux-on-iphone6 re/GPU-META-BOOT.md 1.2):
- * PC (1024 x u32, VA[39:30]) -> PD (512 x u64, VA[29:21]) -> PT (512 x u64, VA[20:12]). All firmware heaps
- * (AGXGart heaps 5..8, 0xe1c0000000..0xe1c4600000) sit under one PC entry, so this keeps one PD and
- * allocates page tables on demand. Only what is mapped here is reachable by the GPU.
+ * Stock Rogue MMU, 4 KiB pages, 40-bit VA and PA (linux-on-iphone6
+ * re/GPU-META-BOOT.md 1.2): PC (1024 x u32, VA[39:30]) -> PD (512 x u64,
+ * VA[29:21]) -> PT (512 x u64, VA[20:12]). All firmware heaps (AGXGart heaps
+ * 5..8, 0xe1c0000000..0xe1c4600000) sit under one PC entry, so this keeps one
+ * PD and allocates page tables on demand. Only what is mapped here is reachable
+ * by the GPU.
  */
 
 #include <linux/dma-mapping.h>
@@ -22,24 +24,32 @@
 #define MMU_PT_INDEX(va)	(((va) >> 12) & 0x1ff)
 #define APPLE_G4P_POOL_VA_K	0x300000000ULL	/* = APPLE_G4P_POOL_VA (uapi) */
 
-/* AGXGart heap table (iOS 10 k10:0x1320 = iOS 12 0x…7135ed0): base, size, PTE flags */
+/*
+ * AGXGart heap table (iOS 10 k10:0x1320 = iOS 12 0x…7135ed0): base, size, PTE
+ * flags
+ */
 static const struct {
 	u64 base, size, flags;
 } g4p_heap_cfg[G4P_NR_HEAPS] = {
-	[G4P_HEAP_FW]      = { 0xe1c0000000ULL, SZ_2M,  G4P_PTE_PM_META_PROTECT },
-	[G4P_HEAP_SHARED]  = { 0xe1c0200000ULL, SZ_32M + SZ_16M, G4P_PTE_PM_META_PROTECT | G4P_PTE_CC },
-	[G4P_HEAP_PRIVATE] = { 0xe1c3200000ULL, SZ_16M, G4P_PTE_PM_META_PROTECT | G4P_PTE_CC },
-	[G4P_HEAP_PIO]     = { 0xe1c4200000ULL, SZ_4M,  G4P_PTE_PM_META_PROTECT | G4P_PTE_SLC_BYPASS },
+	[G4P_HEAP_FW] = { 0xe1c0000000ULL, SZ_2M, G4P_PTE_PM_META_PROTECT },
+	[G4P_HEAP_SHARED] = { 0xe1c0200000ULL, SZ_32M + SZ_16M,
+			      G4P_PTE_PM_META_PROTECT | G4P_PTE_CC },
+	[G4P_HEAP_PRIVATE] = { 0xe1c3200000ULL, SZ_16M,
+			       G4P_PTE_PM_META_PROTECT | G4P_PTE_CC },
+	[G4P_HEAP_PIO] = { 0xe1c4200000ULL, SZ_4M,
+			   G4P_PTE_PM_META_PROTECT | G4P_PTE_SLC_BYPASS },
 };
 
 /*
- * iOS maps the shared heaps cache-coherent (CC) and turns snooping on (Fender +0 bit 29). Linux does not
- * snoop yet, so with CC the GPU's SLC kept a stale copy of host-written memory (a channel pointer read
- * back as 0 after the host had written it, GPU-BRINGUP 8.33). Bring-up default: bypass the SLC instead.
+ * iOS maps the shared heaps cache-coherent (CC) and turns snooping on (Fender
+ * +0 bit 29). Linux does not snoop yet, so with CC the GPU's SLC kept a stale
+ * copy of host-written memory (a channel pointer read back as 0 after the host
+ * had written it, GPU-BRINGUP 8.33). Bring-up default: bypass the SLC instead.
  */
 static bool slc_bypass = true;
 module_param(slc_bypass, bool, 0444);
-MODULE_PARM_DESC(slc_bypass, "map the shared/private firmware heaps SLC-bypass instead of cache-coherent");
+MODULE_PARM_DESC(slc_bypass,
+		 "map the shared/private firmware heaps SLC-bypass instead of cache-coherent");
 
 u64 g4p_mmu_heap_flags(enum g4p_heap heap)
 {
@@ -50,14 +60,15 @@ u64 g4p_mmu_heap_flags(enum g4p_heap heap)
 	return f;
 }
 
-
 /*
- * 8.88: with ios_layout the driver's own allocations in the shared and private heaps start 8 MiB in, so that the
- * C9 harness can put iOS's objects at the addresses iOS used (all below +3 MiB in both heaps, 8.85).
+ * 8.88: with ios_layout the driver's own allocations in the shared and private
+ * heaps start 8 MiB in, so that the C9 harness can put iOS's objects at the
+ * addresses iOS used (all below +3 MiB in both heaps, 8.85).
  */
 static bool ios_layout;
 module_param(ios_layout, bool, 0444);
-MODULE_PARM_DESC(ios_layout, "start the driver's shared/private firmware heap allocations 8 MiB in (C9 replays)");
+MODULE_PARM_DESC(ios_layout,
+		 "start the driver's shared/private firmware heap allocations 8 MiB in (C9 replays)");
 
 /* the firmware heap holding va, or -1 */
 int g4p_mmu_heap_of(u64 va)
@@ -114,8 +125,11 @@ void g4p_mmu_fini(struct device *dev, struct g4p_mmu *mmu)
 	memset(mmu, 0, sizeof(*mmu));
 }
 
-/* map [pa, pa + size) at GPU VA @va (all 4 KiB aligned, inside this PC entry) */
-int g4p_mmu_map(struct device *dev, struct g4p_mmu *mmu, u64 va, phys_addr_t pa, size_t size, u64 flags)
+/*
+ * map [pa, pa + size) at GPU VA @va (all 4 KiB aligned, inside this PC entry)
+ */
+int g4p_mmu_map(struct device *dev, struct g4p_mmu *mmu, u64 va, phys_addr_t pa,
+		size_t size, u64 flags)
 {
 	if (!IS_ALIGNED(va | pa | size, SZ_4K) || !size || MMU_PC_INDEX(va) != mmu->pc_index ||
 	    MMU_PC_INDEX(va + size - 1) != mmu->pc_index || (pa + size - 1) & ~GENMASK_ULL(39, 0))
@@ -151,8 +165,9 @@ static int g4p_mmu_xpd_get(struct device *dev, struct g4p_mmu *mmu, u64 va)
 }
 
 /*
- * One 4 KiB page at @va outside the firmware heaps' PC entry: all such pages share one 1 GiB PC entry (own PD,
- * page tables per 2 MiB on demand), set by the first call. For the code heap / user pool at 0x300000000.
+ * One 4 KiB page at @va outside the firmware heaps' PC entry: all such pages
+ * share one 1 GiB PC entry (own PD, page tables per 2 MiB on demand), set by
+ * the first call. For the code heap / user pool at 0x300000000.
  */
 int g4p_mmu_map_page(struct device *dev, struct g4p_mmu *mmu, u64 va, phys_addr_t pa, u64 flags)
 {
@@ -178,10 +193,12 @@ int g4p_mmu_map_page(struct device *dev, struct g4p_mmu *mmu, u64 va, phys_addr_
 }
 
 /*
- * R5 (8.77, 8.79, 8.84): address space @ctx (1..G4P_NR_VM - 1; loaded into a hardware context slot by
- * g4p_boot_ctx_bind). Its PC is the kernel's with the extra entry replaced by the
- * context's own PD; that PD starts empty and has page tables of its own only: nothing of the extra GiB is
- * shared with the kernel or other contexts (the caller maps the pool pages the context may use). Idempotent.
+ * R5 (8.77, 8.79, 8.84): address space @ctx (1..G4P_NR_VM - 1; loaded into a
+ * hardware context slot by g4p_boot_ctx_bind). Its PC is the kernel's with the
+ * extra entry replaced by the context's own PD; that PD starts empty and has
+ * page tables of its own only: nothing of the extra GiB is shared with the
+ * kernel or other contexts (the caller maps the pool pages the context may
+ * use). Idempotent.
  */
 int g4p_mmu_ctx_init(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx)
 {
@@ -195,24 +212,28 @@ int g4p_mmu_ctx_init(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx)
 	ret = g4p_mmu_xpd_get(dev, mmu, APPLE_G4P_POOL_VA_K);
 	if (ret)
 		return ret;
-	c = kzalloc(sizeof(*c), GFP_KERNEL);
+	c = kzalloc_obj(*c, GFP_KERNEL);
 	if (!c)
 		return -ENOMEM;
 	mmu->ctx[ctx] = c;
 	c->pc = dma_alloc_coherent(dev, SZ_4K, &c->pc_dma, GFP_KERNEL);
 	c->pd = dma_alloc_coherent(dev, SZ_4K, &c->pd_dma, GFP_KERNEL);
 	c->fpd = dma_alloc_coherent(dev, SZ_4K, &c->fpd_dma, GFP_KERNEL);
-	for (unsigned int i = 0; i < G4P_CTX_FW_PAGES && c->fpd; i++)
-		if (!(c->fpage[i] = dma_alloc_coherent(dev, SZ_4K, &c->fpage_dma[i], GFP_KERNEL)))
+	for (unsigned int i = 0; i < G4P_CTX_FW_PAGES && c->fpd; i++) {
+		c->fpage[i] = dma_alloc_coherent(dev, SZ_4K, &c->fpage_dma[i],
+						 GFP_KERNEL);
+		if (!c->fpage[i])
 			break;
+	}
 	if (!c->pc || !c->pd || !c->fpd || !c->fpage[G4P_CTX_FW_PAGES - 1]) {
 		g4p_mmu_ctx_fini(dev, mmu, ctx);
 		return -ENOMEM;
 	}
 	/*
-	 * 8.81: only two PC entries: the extra GiB (own PD) and the firmware heaps' GiB (own PD, empty until the
-	 * job slots' private pages are mapped). The kernel's firmware heaps, PIO register windows included, are
-	 * not reachable from a user context.
+	 * 8.81: only two PC entries: the extra GiB (own PD) and the firmware
+	 * heaps' GiB (own PD, empty until the job slots' private pages are
+	 * mapped). The kernel's firmware heaps, PIO register windows included,
+	 * are not reachable from a user context.
 	 */
 	c->pc[MMU_PC_INDEX(mmu->xva)] = ((c->pd_dma >> 12) << 4) | MMU_PC_VALID;
 	c->pc[mmu->pc_index] = ((c->fpd_dma >> 12) << 4) | MMU_PC_VALID;
@@ -245,17 +266,19 @@ void g4p_mmu_ctx_fini(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx)
 }
 
 /*
- * 8.81: private page @page of context @ctx at @va in the firmware heaps' GiB of that context only (idempotent:
- * the same page at the same VA again is fine)
+ * 8.81: private page @page of context @ctx at @va in the firmware heaps' GiB of
+ * that context only (idempotent: the same page at the same VA again is fine)
  */
-int g4p_mmu_ctx_map_fw_page(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx, u64 va, unsigned int page,
+int g4p_mmu_ctx_map_fw_page(struct device *dev, struct g4p_mmu *mmu,
+			    unsigned int ctx, u64 va, unsigned int page,
 			    u64 flags)
 {
 	struct g4p_mmu_ctx *c = ctx && ctx < G4P_NR_VM ? mmu->ctx[ctx] : NULL;
 	unsigned int d = MMU_PD_INDEX(va);
 	u64 pte;
 
-	if (!c || page >= G4P_CTX_FW_PAGES || MMU_PC_INDEX(va) != mmu->pc_index || !IS_ALIGNED(va, SZ_4K))
+	if (!c || page >= G4P_CTX_FW_PAGES ||
+	    MMU_PC_INDEX(va) != mmu->pc_index || !IS_ALIGNED(va, SZ_4K))
 		return -EINVAL;
 	if (!c->fpt[d]) {
 		c->fpt[d] = dma_alloc_coherent(dev, SZ_4K, &c->fpt_dma[d], GFP_KERNEL);
@@ -271,13 +294,14 @@ int g4p_mmu_ctx_map_fw_page(struct device *dev, struct g4p_mmu *mmu, unsigned in
 }
 
 /* one page of the extra GiB (pool or user range) in context @ctx */
-int g4p_mmu_ctx_map_page(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx, u64 va, phys_addr_t pa,
-			 u64 flags)
+int g4p_mmu_ctx_map_page(struct device *dev, struct g4p_mmu *mmu,
+			 unsigned int ctx, u64 va, phys_addr_t pa, u64 flags)
 {
 	struct g4p_mmu_ctx *c = ctx && ctx < G4P_NR_VM ? mmu->ctx[ctx] : NULL;
 	unsigned int d = MMU_PD_INDEX(va);
 
-	if (!c || (va & ~(u64)(SZ_1G - 1)) != mmu->xva || !IS_ALIGNED(va | pa, SZ_4K) || pa & ~GENMASK_ULL(39, 0))
+	if (!c || (va & ~(u64)(SZ_1G - 1)) != mmu->xva ||
+	    !IS_ALIGNED(va | pa, SZ_4K) || pa & ~GENMASK_ULL(39, 0))
 		return -EINVAL;
 	if (!c->pt[d]) {
 		c->pt[d] = dma_alloc_coherent(dev, SZ_4K, &c->pt_dma[d], GFP_KERNEL);
@@ -300,7 +324,10 @@ void g4p_mmu_ctx_unmap_page(struct g4p_mmu *mmu, unsigned int ctx, u64 va)
 		c->pt[d][MMU_PT_INDEX(va)] = 0;
 }
 
-/* clear one page of the extra entry (the next job's MMU invalidate makes it visible) */
+/*
+ * clear one page of the extra entry (the next job's MMU invalidate makes it
+ * visible)
+ */
 void g4p_mmu_unmap_page(struct g4p_mmu *mmu, u64 va)
 {
 	unsigned int d = MMU_PD_INDEX(va);
@@ -309,8 +336,12 @@ void g4p_mmu_unmap_page(struct g4p_mmu *mmu, u64 va)
 		mmu->xpt[d][MMU_PT_INDEX(va)] = 0;
 }
 
-/* a zeroed, non-cacheable buffer mapped into @heap with the heap's PTE flags (bump allocated) */
-int g4p_bo_alloc(struct device *dev, struct g4p_mmu *mmu, enum g4p_heap heap, size_t size, struct g4p_bo *bo)
+/*
+ * a zeroed, non-cacheable buffer mapped into @heap with the heap's PTE flags
+ * (bump allocated)
+ */
+int g4p_bo_alloc(struct device *dev, struct g4p_mmu *mmu, enum g4p_heap heap,
+		 size_t size, struct g4p_bo *bo)
 {
 	u64 va = mmu->heap_next[heap];
 	int ret;
@@ -333,8 +364,12 @@ int g4p_bo_alloc(struct device *dev, struct g4p_mmu *mmu, enum g4p_heap heap, si
 	return 0;
 }
 
-/* a physical register window in the PIO heap (the firmware's view of RGX, Fender, AIC) */
-int g4p_mmu_map_pio(struct device *dev, struct g4p_mmu *mmu, phys_addr_t pa, size_t size, u64 *gpuva)
+/*
+ * a physical register window in the PIO heap (the firmware's view of RGX,
+ * Fender, AIC)
+ */
+int g4p_mmu_map_pio(struct device *dev, struct g4p_mmu *mmu, phys_addr_t pa,
+		    size_t size, u64 *gpuva)
 {
 	u64 va = mmu->heap_next[G4P_HEAP_PIO];
 	int ret;
@@ -350,7 +385,10 @@ int g4p_mmu_map_pio(struct device *dev, struct g4p_mmu *mmu, phys_addr_t pa, siz
 	return 0;
 }
 
-/* the buffer's pages stay mapped (the GPU MMU tables go with g4p_mmu_fini, after power-off) */
+/*
+ * the buffer's pages stay mapped (the GPU MMU tables go with g4p_mmu_fini,
+ * after power-off)
+ */
 void g4p_bo_free(struct device *dev, struct g4p_bo *bo)
 {
 	if (bo->view) {
@@ -367,7 +405,10 @@ u64 g4p_fw_heap_base(void)
 	return g4p_heap_cfg[G4P_HEAP_FW].base;
 }
 
-/* the firmware's address for a GPU VA in its heaps (convertGPUVA, re/GPU-META-BOOT.md 2.2) */
+/*
+ * the firmware's address for a GPU VA in its heaps (convertGPUVA,
+ * re/GPU-META-BOOT.md 2.2)
+ */
 u32 g4p_fw_addr(u64 gpuva, bool cached)
 {
 	return (u32)(gpuva + 0x40000000) | (cached ? 0x40000000 : 0xc0000000);

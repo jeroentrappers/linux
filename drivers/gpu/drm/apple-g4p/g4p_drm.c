@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple A8 GPU (G4P): DRM render node, bring-up version (linux-on-iphone6 re/GPU-BRINGUP.md 8.64).
+ * Apple A8 GPU (G4P): DRM render node, bring-up version (linux-on-iphone6
+ * re/GPU-BRINGUP.md 8.64).
  *
- * Compute only. One contiguous pool (module parameter pool_mb) is allocated on first use and mapped at GPU VA
- * 0x300000000 before every firmware boot the DRM path starts, so buffers need no mapping after the boot
- * (post-boot mappings are not reliable yet, 8.34). Buffers are page ranges of the pool; page 0 holds the
- * driver's own PDS programs. SUBMIT runs a job image in the C8 record format (g4p_boot.c g4p_c8_job) on the
- * firmware's compute channel and waits for its completion stamp; jobs follow each other in one firmware boot
- * (8.63). Since then: separate BOs and VM_BIND (8.65, 8.71), async submits with sync objects (8.68, 8.69),
- * idle power-off (8.67) and (R5, 8.77) one GPU memory context per open file: separate BOs live in the file's
- * own page tables, the pool (code) stays shared by all.
+ * Compute only. One contiguous pool (module parameter pool_mb) is allocated on
+ * first use and mapped at GPU VA 0x300000000 before every firmware boot the DRM
+ * path starts, so buffers need no mapping after the boot (post-boot mappings
+ * are not reliable yet, 8.34). Buffers are page ranges of the pool; page 0
+ * holds the driver's own PDS programs. SUBMIT runs a job image in the C8 record
+ * format (g4p_boot.c g4p_c8_job) on the firmware's compute channel and waits
+ * for its completion stamp; jobs follow each other in one firmware boot (8.63).
+ * Since then: separate BOs and VM_BIND (8.65, 8.71), async submits with sync
+ * objects (8.68, 8.69), idle power-off (8.67) and (R5, 8.77) one GPU memory
+ * context per open file: separate BOs live in the file's own page tables, the
+ * pool (code) stays shared by all.
  */
 
 #include <linux/bitmap.h>
@@ -33,12 +37,17 @@
 
 static unsigned int idle_ms = 1000;
 module_param(idle_ms, uint, 0644);
-MODULE_PARM_DESC(idle_ms, "power the GPU off this long after the last DRM submit (0 = stay on); 8.67");
+MODULE_PARM_DESC(idle_ms,
+		 "power the GPU off this long after the last DRM submit (0 = stay on); 8.67");
 
-/* GPC boot (fw_idle): the firmware powers the core off between jobs itself; the host power-off only frees memory */
+/*
+ * GPC boot (fw_idle): the firmware powers the core off between jobs itself; the
+ * host power-off only frees memory
+ */
 static unsigned int idle_ms_gpc = 30000;
 module_param(idle_ms_gpc, uint, 0644);
-MODULE_PARM_DESC(idle_ms_gpc, "with fw_idle: power the GPU off and free its memory this long after the last submit (0 = stay on)");
+MODULE_PARM_DESC(idle_ms_gpc,
+		 "with fw_idle: power the GPU off and free its memory this long after the last submit (0 = stay on)");
 
 unsigned int g4p_idle_delay_ms(struct g4p *g)
 {
@@ -47,11 +56,14 @@ unsigned int g4p_idle_delay_ms(struct g4p *g)
 
 static bool raw_jobs;
 module_param(raw_jobs, bool, 0644);
-MODULE_PARM_DESC(raw_jobs, "accept HEAP, CMD and REG records in DRM job images (bring-up tools only: they reach memory and registers outside the file's context)");
+MODULE_PARM_DESC(raw_jobs,
+		 "accept HEAP, CMD and REG records in DRM job images (bring-up tools only: they reach memory and registers outside the file's context)");
 
-static unsigned int pool_mb = 4;	/* at most 64: the VM_BIND code window starts at pool + 64 MiB (9.19) */
+/* at most 64: the VM_BIND code window starts at pool + 64 MiB (9.19) */
+static unsigned int pool_mb = 4;
 module_param(pool_mb, uint, 0444);
-MODULE_PARM_DESC(pool_mb, "size of the DRM pool in MiB (contiguous, from CMA; mapped at GPU VA 0x300000000)");
+MODULE_PARM_DESC(pool_mb,
+		 "size of the DRM pool in MiB (contiguous, from CMA; mapped at GPU VA 0x300000000)");
 
 struct g4p_gem {
 	struct drm_gem_object base;
@@ -62,7 +74,10 @@ struct g4p_gem {
 	struct list_head node;		/* g->sep_bos, while mapped */
 	bool mapped;
 	unsigned int ctx;		/* R5: the memory context of the file that created it */
-	/* 9.15: imported dma-buf (one contiguous DMA segment, no CPU mapping); its context is set by VM_BIND */
+	/*
+	 * 9.15: imported dma-buf (one contiguous DMA segment, no CPU mapping);
+	 * its context is set by VM_BIND
+	 */
 	struct sg_table *sgt;
 };
 
@@ -74,11 +89,20 @@ struct g4p_map {
 	u64 va, offset, size;
 };
 
-/* R5 (8.77): per DRM file: its own GPU memory context (1..7) and VA allocator for separate BOs */
+/*
+ * R5 (8.77): per DRM file: its own GPU memory context (1..7) and VA allocator
+ * for separate BOs
+ */
 struct g4p_file {
 	unsigned int ctx;
 	u64 sep_next;
 };
+
+/* the address space (MMU context) of an open file */
+static unsigned int g4p_file_ctx(struct drm_file *file)
+{
+	return ((struct g4p_file *)file->driver_priv)->ctx;
+}
 
 #define G4P_SEP_VA	0x320000000ULL
 
@@ -87,7 +111,10 @@ struct g4p_zombie {
 	struct list_head node;
 };
 
-/* after power-off (g4p_boot_free): release memory of separate BOs freed while the GPU was on */
+/*
+ * after power-off (g4p_boot_free): release memory of separate BOs freed while
+ * the GPU was on
+ */
 void g4p_drm_reap(struct g4p *g)
 {
 	struct g4p_zombie *z, *t;
@@ -102,7 +129,10 @@ void g4p_drm_reap(struct g4p *g)
 	}
 }	/* separate BOs: from here, never reused (bring-up) */
 
-/* memory the GPU may still reach: freed by g4p_drm_reap at the next power-off (never while wedged) */
+/*
+ * memory the GPU may still reach: freed by g4p_drm_reap at the next power-off
+ * (never while wedged)
+ */
 static bool g4p_park(struct g4p *g, const struct g4p_bo *mem)
 {
 	struct g4p_zombie *z = kmalloc(sizeof(*z), GFP_KERNEL);
@@ -143,21 +173,26 @@ static int g4p_pool_get_locked(struct g4p *g)
 	g->pool.size = size;
 	g->pool.gpuva = APPLE_G4P_POOL_VA;
 	g->pool_pages = size / SZ_4K;
-	set_bit(0, g->pool_map);	/* the driver's PDS programs (terminate at +0x100, data at +0x200) */
+	/* the driver's PDS programs (terminate at +0x100, data at +0x200) */
+	set_bit(0, g->pool_map);
 	return 0;
 }
 
 static struct dma_fence *g4p_wait_target(struct g4p *g, bool all);
 
 /*
- * 8.70: the GPU MMU invalidate that the firmware runs at a kick (gart_inval) only takes effect for the job after
- * that one: a job right after an unmap can still use the old translation, any later job faults. So after an
- * unmap one empty job (STREAM_TERMINATE only) makes the unmap effective, and the memory can be freed.
+ * 8.70: the GPU MMU invalidate that the firmware runs at a kick (gart_inval)
+ * only takes effect for the job after that one: a job right after an unmap can
+ * still use the old translation, any later job faults. So after an unmap one
+ * empty job (STREAM_TERMINATE only) makes the unmap effective, and the memory
+ * can be freed.
  *
- * 8.78: the same empty job is what completes a job: some of a compute job's stores are still in a GPU cache
- * when its stamp is written, and reach memory only at the next kick, translated in *that* kick's memory
- * context (seen: another client's buffer at the same VA received them). So every DRM job is followed by an
- * empty job in its own context (g->job_ctx), and its fence waits for that one.
+ * 8.78: the same empty job is what completes a job: some of a compute job's
+ * stores are still in a GPU cache when its stamp is written, and reach memory
+ * only at the next kick, translated in *that* kick's memory context (seen:
+ * another client's buffer at the same VA received them). So every DRM job is
+ * followed by an empty job in its own context (g->job_ctx), and its fence waits
+ * for that one.
  */
 static int g4p_flush_unmap_locked(struct g4p *g)
 {
@@ -172,8 +207,9 @@ static int g4p_flush_unmap_locked(struct g4p *g)
 }
 
 /*
- * 8.79: the same, in address space @ctx (an unmap there: its invalidate word changes). 8.84: one that is in no
- * hardware slot needs none: its jobs are done, and loading it into a slot again flushes the MMU caches.
+ * 8.79: the same, in address space @ctx (an unmap there: its invalidate word
+ * changes). 8.84: one that is in no hardware slot needs none: its jobs are
+ * done, and loading it into a slot again flushes the MMU caches.
  */
 static int g4p_flush_ctx_locked(struct g4p *g, unsigned int ctx)
 {
@@ -208,7 +244,10 @@ static void g4p_gem_free(struct drm_gem_object *obj)
 				g4p_recover_locked(g, "flush after an imported buffer's unmap");
 		}
 		if (g->wedged && bo->mapped) {
-			/* re/GPU-RECOVERY.md: the core may still write it: keep the import (and the exporter's pages) */
+			/*
+			 * re/GPU-RECOVERY.md: the core may still write it: keep
+			 * the import (and the exporter's pages)
+			 */
 			mutex_unlock(&g->lock);
 			dev_warn(g->dev, "GPU wedged: imported buffer kept until a reboot\n");
 			return;
@@ -222,13 +261,17 @@ static void g4p_gem_free(struct drm_gem_object *obj)
 	if (bo->separate && !bo->mapped) {
 		if (!g->wedged)
 			dma_free_coherent(g->dev, bo->mem.size, bo->mem.cpu, bo->mem.dma);
-		else if (!g4p_park(g, &bo->mem))	/* re/GPU-RECOVERY.md: stale translations may remain */
+		/* re/GPU-RECOVERY.md: stale translations may remain */
+		else if (!g4p_park(g, &bo->mem))
 			dev_warn(g->dev, "GPU wedged: buffer memory leaked\n");
 	} else if (bo->separate) {
 		list_del(&bo->node);
 		g4p_boot_unmap_range(g, bo->ctx, bo->mem.gpuva, bo->mem.size);
 		if (g->wedged || (g->powered && g->boot && g4p_flush_ctx_locked(g, bo->ctx))) {
-			/* the flush job failed (or the GPU is wedged): park the memory until the GPU is off (and recover) */
+			/*
+			 * the flush job failed (or the GPU is wedged): park the
+			 * memory until the GPU is off (and recover)
+			 */
 			struct g4p_zombie *z = kmalloc(sizeof(*z), GFP_KERNEL);
 
 			if (z) {
@@ -241,10 +284,15 @@ static void g4p_gem_free(struct drm_gem_object *obj)
 			dma_free_coherent(g->dev, bo->mem.size, bo->mem.cpu, bo->mem.dma);
 		}
 	} else {
-		/* 8.79: out of its context first, so the pages can go to another file */
+		/*
+		 * 8.79: out of its context first, so the pages can go to
+		 * another file
+		 */
 		g4p_boot_pool_unmap(g, bo->ctx, bo->first, bo->npages);
-		if (bo->ctx && g->powered && g->boot && g4p_flush_ctx_locked(g, bo->ctx))
-			g4p_recover_locked(g, "flush after a pool buffer's unmap");	/* the next boot maps without them */
+		/* a failed flush recovers: the next boot maps without them */
+		if (bo->ctx && g->powered && g->boot &&
+		    g4p_flush_ctx_locked(g, bo->ctx))
+			g4p_recover_locked(g, "flush after a pool buffer's unmap");
 		memset(g->pool_owner + bo->first, 0, bo->npages);
 		bitmap_clear(g->pool_map, bo->first, bo->npages);
 	}
@@ -266,21 +314,29 @@ static int g4p_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 		vma->vm_pgoff = 0;
 		return dma_mmap_coherent(g->dev, vma, bo->mem.cpu, bo->mem.dma, bo->mem.size);
 	}
-	/* dma_mmap_coherent() maps the pool from page vm_pgoff: point it at this buffer's pages */
+	/*
+	 * dma_mmap_coherent() maps the pool from page vm_pgoff: point it at
+	 * this buffer's pages
+	 */
 	vma->vm_pgoff = bo->first;
 	return dma_mmap_coherent(g->dev, vma, g->pool.cpu, g->pool.dma, g->pool.size);
 }
 
-/* drm_gem_mmap_obj() takes a reference per mapping; these drop it when the mapping goes */
+/*
+ * drm_gem_mmap_obj() takes a reference per mapping; these drop it when the
+ * mapping goes
+ */
 static const struct vm_operations_struct g4p_gem_vm_ops = {
 	.open = drm_gem_vm_open,
 	.close = drm_gem_vm_close,
 };
 
 /*
- * 9.68: PRIME export of the driver's own buffers (Mesa's WSI exports swapchain images: vkmark's headless window at
- * 750x1334 no longer fits the display carve-out). Both kinds are coherent DMA memory: a separate buffer is one
- * allocation, a pool buffer a page range of the pool. Imported buffers are not re-exported.
+ * 9.68: PRIME export of the driver's own buffers (Mesa's WSI exports swapchain
+ * images: vkmark's headless window at 750x1334 no longer fits the display
+ * carve-out). Both kinds are coherent DMA memory: a separate buffer is one
+ * allocation, a pool buffer a page range of the pool. Imported buffers are not
+ * re-exported.
  */
 static struct sg_table *g4p_gem_get_sg_table(struct drm_gem_object *obj)
 {
@@ -291,14 +347,16 @@ static struct sg_table *g4p_gem_get_sg_table(struct drm_gem_object *obj)
 
 	if (bo->sgt)
 		return ERR_PTR(-EINVAL);
-	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	sgt = kzalloc_obj(*sgt, GFP_KERNEL);
 	if (!sgt)
 		return ERR_PTR(-ENOMEM);
 	if (bo->separate)
 		ret = dma_get_sgtable(g->dev, sgt, bo->mem.cpu, bo->mem.dma, bo->mem.size);
 	else
-		ret = dma_get_sgtable(g->dev, sgt, g->pool.cpu + (size_t)bo->first * SZ_4K,
-				      g->pool.dma + (dma_addr_t)bo->first * SZ_4K, (size_t)bo->npages * SZ_4K);
+		ret = dma_get_sgtable(g->dev, sgt,
+				      g->pool.cpu + (size_t)bo->first * SZ_4K,
+				      g->pool.dma + (dma_addr_t)bo->first * SZ_4K,
+				      (size_t)bo->npages * SZ_4K);
 	if (ret) {
 		kfree(sgt);
 		return ERR_PTR(ret);
@@ -332,13 +390,16 @@ static int g4p_ioctl_get_param(struct drm_device *drm, void *data, struct drm_fi
 		a->value = g->have_id ? g->core_rev : 0;
 		return 0;
 	case DRM_APPLE_G4P_PARAM_MEMORY_CONTEXT:
-		a->value = ((struct g4p_file *)file->driver_priv)->ctx;
+		a->value = g4p_file_ctx(file);
 		return 0;
 	}
 	return -EINVAL;
 }
 
-/* map every separate BO into a new boot (g4p_boot_start, before the firmware runs) */
+/*
+ * map every separate BO into a new boot (g4p_boot_start, before the firmware
+ * runs)
+ */
 int g4p_drm_map_separate(struct g4p *g)
 {
 	struct g4p_gem *bo;
@@ -348,14 +409,18 @@ int g4p_drm_map_separate(struct g4p *g)
 
 	list_for_each_entry(bo, &g->sep_bos, node)
 		if (!ret)
-			ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva, bo->mem.dma, bo->mem.size);
+			ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva,
+						 bo->mem.dma, bo->mem.size);
 	list_for_each_entry(m, &g->maps, node)
 		if (!ret)
-			ret = g4p_boot_map_range(g, m->ctx, m->va, m->bo->mem.dma + m->offset, m->size);
+			ret = g4p_boot_map_range(g, m->ctx, m->va,
+						 m->bo->mem.dma + m->offset,
+						 m->size);
 	return ret;
 }
 
-static int g4p_bo_create_separate(struct g4p *g, struct drm_file *file, struct g4p_gem *bo, unsigned int n,
+static int g4p_bo_create_separate(struct g4p *g, struct drm_file *file,
+				  struct g4p_gem *bo, unsigned int n,
 				  struct drm_apple_g4p_bo_create *a)
 {
 	struct g4p_file *gf = file->driver_priv;
@@ -374,7 +439,10 @@ static int g4p_bo_create_separate(struct g4p *g, struct drm_file *file, struct g
 	mutex_lock(&g->lock);
 	ret = 0;
 	if (!(a->flags & APPLE_G4P_BO_NOMAP)) {
-		/* driver-chosen VA from the top half of the user range (VM_BIND users get the bottom half) */
+		/*
+		 * driver-chosen VA from the top half of the user range (VM_BIND
+		 * users get the bottom half)
+		 */
 		if (!gf->sep_next)
 			gf->sep_next = G4P_SEP_VA;
 		if (gf->sep_next + size > APPLE_G4P_USER_VA_END) {
@@ -383,7 +451,8 @@ static int g4p_bo_create_separate(struct g4p *g, struct drm_file *file, struct g
 		}
 		bo->mem.gpuva = gf->sep_next;
 		gf->sep_next += ALIGN(size, SZ_64K);	/* a gap between buffers: overruns fault */
-		ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva, bo->mem.dma, size);	/* post-boot if running */
+		/* post-boot if running */
+		ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva, bo->mem.dma, size);
 		if (!ret) {
 			list_add_tail(&bo->node, &g->sep_bos);
 			bo->mapped = true;
@@ -411,7 +480,10 @@ unlock:
 	return 0;
 }
 
-/* 8.71: does [va, va + size) overlap a mapped separate BO of memory context ctx? */
+/*
+ * 8.71: does [va, va + size) overlap a mapped separate BO of memory context
+ * ctx?
+ */
 static bool g4p_va_busy(struct g4p *g, unsigned int ctx, u64 va, u64 size)
 {
 	struct g4p_gem *o;
@@ -428,7 +500,8 @@ static bool g4p_va_busy(struct g4p *g, unsigned int ctx, u64 va, u64 size)
 }
 
 /* 9.22: map / unmap a range of a buffer; called with g->lock held */
-static int g4p_vm_bind_range_locked(struct g4p *g, struct g4p_gem *bo, struct drm_apple_g4p_vm_bind *a)
+static int g4p_vm_bind_range_locked(struct g4p *g, struct g4p_gem *bo,
+				    struct drm_apple_g4p_vm_bind *a)
 {
 	struct g4p_map *m;
 	int ret;
@@ -441,7 +514,8 @@ static int g4p_vm_bind_range_locked(struct g4p *g, struct g4p_gem *bo, struct dr
 			g4p_boot_unmap_range(g, m->ctx, m->va, m->size);
 			if (g->powered && g->boot && g4p_flush_ctx_locked(g, m->ctx))
 				g4p_recover_locked(g, "flush after a VM_BIND unmap");
-			drm_gem_object_put(&bo->base);	/* the buffer itself is kept by its handle */
+			/* the buffer itself is kept by its handle */
+			drm_gem_object_put(&bo->base);
 			kfree(m);
 			return 0;
 		}
@@ -450,8 +524,10 @@ static int g4p_vm_bind_range_locked(struct g4p *g, struct g4p_gem *bo, struct dr
 	if (a->op != APPLE_G4P_VM_BIND_MAP)
 		return -EINVAL;
 	{
-		bool user = a->gpu_va >= APPLE_G4P_USER_VA_START && a->gpu_va + a->size <= APPLE_G4P_USER_VA_END;
-		bool code = a->gpu_va >= APPLE_G4P_CODE_VA_START && a->gpu_va + a->size <= APPLE_G4P_CODE_VA_END;
+		bool user = a->gpu_va >= APPLE_G4P_USER_VA_START &&
+			    a->gpu_va + a->size <= APPLE_G4P_USER_VA_END;
+		bool code = a->gpu_va >= APPLE_G4P_CODE_VA_START &&
+			    a->gpu_va + a->size <= APPLE_G4P_CODE_VA_END;
 
 		if (!IS_ALIGNED(a->gpu_va | a->offset | a->size, SZ_4K) || (!user && !code) ||
 		    a->offset >= bo->mem.size || a->size > bo->mem.size - a->offset)
@@ -459,10 +535,16 @@ static int g4p_vm_bind_range_locked(struct g4p *g, struct g4p_gem *bo, struct dr
 	}
 	if (g4p_va_busy(g, bo->ctx, a->gpu_va, a->size))
 		return -EBUSY;
-	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	m = kzalloc_obj(*m, GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
-	*m = (struct g4p_map){ .bo = bo, .ctx = bo->ctx, .va = a->gpu_va, .offset = a->offset, .size = a->size };
+	*m = (struct g4p_map){
+		.bo = bo,
+		.ctx = bo->ctx,
+		.va = a->gpu_va,
+		.offset = a->offset,
+		.size = a->size,
+	};
 	ret = g4p_boot_map_range(g, m->ctx, m->va, bo->mem.dma + m->offset, m->size);
 	if (ret) {
 		g4p_boot_unmap_range(g, m->ctx, m->va, m->size);
@@ -487,9 +569,10 @@ static int g4p_ioctl_vm_bind(struct drm_device *drm, void *data, struct drm_file
 	if (!obj)
 		return -ENOENT;
 	bo = to_g4p_gem(obj);
-	if (bo->sgt && !bo->ctx)	/* 9.15: an import belongs to the address space that binds it first */
-		bo->ctx = ((struct g4p_file *)file->driver_priv)->ctx;
-	if (!bo->separate || bo->ctx != ((struct g4p_file *)file->driver_priv)->ctx) {
+	/* 9.15: an import belongs to the address space that binds it first */
+	if (bo->sgt && !bo->ctx)
+		bo->ctx = g4p_file_ctx(file);
+	if (!bo->separate || bo->ctx != g4p_file_ctx(file)) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -500,15 +583,18 @@ static int g4p_ioctl_vm_bind(struct drm_device *drm, void *data, struct drm_file
 		}
 	}
 	mutex_lock(&g->lock);
-	if (a->size || (a->op == APPLE_G4P_VM_BIND_UNMAP && !(bo->mapped && bo->mem.gpuva == a->gpu_va))) {
+	if (a->size || (a->op == APPLE_G4P_VM_BIND_UNMAP &&
+			!(bo->mapped && bo->mem.gpuva == a->gpu_va))) {
 		ret = g4p_vm_bind_range_locked(g, bo, a);
 		mutex_unlock(&g->lock);
 		goto out;
 	}
 	switch (a->op) {
 	case APPLE_G4P_VM_BIND_MAP:
-		bool user = a->gpu_va >= APPLE_G4P_USER_VA_START && a->gpu_va + bo->mem.size <= APPLE_G4P_USER_VA_END;
-		bool code = a->gpu_va >= APPLE_G4P_CODE_VA_START && a->gpu_va + bo->mem.size <= APPLE_G4P_CODE_VA_END;
+		bool user = a->gpu_va >= APPLE_G4P_USER_VA_START &&
+			    a->gpu_va + bo->mem.size <= APPLE_G4P_USER_VA_END;
+		bool code = a->gpu_va >= APPLE_G4P_CODE_VA_START &&
+			    a->gpu_va + bo->mem.size <= APPLE_G4P_CODE_VA_END;
 
 		if (bo->mapped || !IS_ALIGNED(a->gpu_va, SZ_4K) || (!user && !code) ||
 		    a->gpu_va + bo->mem.size < a->gpu_va) {
@@ -517,7 +603,8 @@ static int g4p_ioctl_vm_bind(struct drm_device *drm, void *data, struct drm_file
 			ret = -EBUSY;
 		} else {
 			bo->mem.gpuva = a->gpu_va;
-			ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva, bo->mem.dma, bo->mem.size);
+			ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva,
+						 bo->mem.dma, bo->mem.size);
 			if (!ret) {
 				list_add_tail(&bo->node, &g->sep_bos);
 				bo->mapped = true;
@@ -532,8 +619,9 @@ static int g4p_ioctl_vm_bind(struct drm_device *drm, void *data, struct drm_file
 		list_del(&bo->node);
 		bo->mapped = false;
 		g4p_boot_unmap_range(g, bo->ctx, bo->mem.gpuva, bo->mem.size);
+		/* a failed flush recovers: the next boot maps without it */
 		if (g->powered && g->boot && g4p_flush_ctx_locked(g, bo->ctx))
-			g4p_recover_locked(g, "flush after a VM_BIND unmap");	/* the next boot maps without it */
+			g4p_recover_locked(g, "flush after a VM_BIND unmap");
 		break;
 	default:
 		ret = -EINVAL;
@@ -553,11 +641,13 @@ static int g4p_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_fi
 	unsigned int n;
 	int ret;
 
-	if ((a->flags & ~(APPLE_G4P_BO_SEPARATE | APPLE_G4P_BO_NOMAP)) || !a->size || a->size > SZ_64M ||
-	    ((a->flags & APPLE_G4P_BO_NOMAP) && !(a->flags & APPLE_G4P_BO_SEPARATE)))
+	if ((a->flags & ~(APPLE_G4P_BO_SEPARATE | APPLE_G4P_BO_NOMAP)) ||
+	    !a->size || a->size > SZ_64M ||
+	    ((a->flags & APPLE_G4P_BO_NOMAP) &&
+	     !(a->flags & APPLE_G4P_BO_SEPARATE)))
 		return -EINVAL;
 	n = DIV_ROUND_UP(a->size, SZ_4K);
-	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	bo = kzalloc_obj(*bo, GFP_KERNEL);
 	if (!bo)
 		return -ENOMEM;
 	if (a->flags & APPLE_G4P_BO_SEPARATE)
@@ -571,11 +661,13 @@ static int g4p_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_fi
 		} else {
 			bitmap_set(g->pool_map, first, n);
 			/* 8.79: only the owner's context maps these pages */
-			memset(g->pool_owner + first, ((struct g4p_file *)file->driver_priv)->ctx, n);
-			memset(g->pool.cpu + (size_t)first * SZ_4K, 0, (size_t)n * SZ_4K);
-			ret = g4p_boot_pool_map(g, ((struct g4p_file *)file->driver_priv)->ctx, first, n);
+			memset(g->pool_owner + first, g4p_file_ctx(file), n);
+			memset(g->pool.cpu + (size_t)first * SZ_4K, 0,
+			       (size_t)n * SZ_4K);
+			ret = g4p_boot_pool_map(g, g4p_file_ctx(file), first, n);
 			if (ret) {
-				g4p_boot_pool_unmap(g, ((struct g4p_file *)file->driver_priv)->ctx, first, n);
+				g4p_boot_pool_unmap(g, g4p_file_ctx(file), first,
+						    n);
 				memset(g->pool_owner + first, 0, n);
 				bitmap_clear(g->pool_map, first, n);
 			}
@@ -588,7 +680,7 @@ static int g4p_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_fi
 	}
 	bo->first = first;
 	bo->npages = n;
-	bo->ctx = ((struct g4p_file *)file->driver_priv)->ctx;
+	bo->ctx = g4p_file_ctx(file);
 	bo->base.funcs = &g4p_gem_funcs;
 	drm_gem_private_object_init(drm, &bo->base, (size_t)n * SZ_4K);
 	ret = drm_gem_create_mmap_offset(&bo->base);
@@ -604,7 +696,10 @@ static int g4p_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_fi
 	return 0;
 }
 
-/* 8.68: one fence per async job; signalled from the firmware IRQ or, on timeout, with an error */
+/*
+ * 8.68: one fence per async job; signalled from the firmware IRQ or, on
+ * timeout, with an error
+ */
 static const char *g4p_fence_driver(struct dma_fence *f) { return "apple-g4p"; }
 static const char *g4p_fence_timeline(struct dma_fence *f) { return "compute"; }
 
@@ -618,7 +713,10 @@ static const struct dma_fence_ops g4p_fence_ops = {
 
 static void g4p_arm_timeout(struct g4p *g);
 
-/* complete jobs in flight, oldest first, while their stamps are in memory (IRQ or process context) */
+/*
+ * complete jobs in flight, oldest first, while their stamps are in memory (IRQ
+ * or process context)
+ */
 void g4p_drm_irq(struct g4p *g)
 {
 	struct dma_fence *done[G4P_FQ];
@@ -627,10 +725,12 @@ void g4p_drm_irq(struct g4p *g)
 
 	spin_lock_irqsave(&g->fence_lock, flags);
 	/*
-	 * each entry: the job and its write-back job right after it (8.78). The firmware skips the first one's
-	 * stamp (the second is already queued), so the second's stamp completes both.
+	 * each entry: the job and its write-back job right after it (8.78). The
+	 * firmware skips the first one's stamp (the second is already queued),
+	 * so the second's stamp completes both.
 	 */
-	while (g->fq_tail != g->fq_head && g4p_boot_job_done(g, g->fq_job[g->fq_tail % G4P_FQ] + 1)) {
+	while (g->fq_tail != g->fq_head &&
+	       g4p_boot_job_done(g, g->fq_job[g->fq_tail % G4P_FQ] + 1)) {
 		g4p_boot_job_retire(g, g->fq_job[g->fq_tail % G4P_FQ]);
 		done[n++] = g->fq[g->fq_tail % G4P_FQ];
 		g->fq[g->fq_tail % G4P_FQ] = NULL;
@@ -646,9 +746,10 @@ void g4p_drm_irq(struct g4p *g)
 }
 
 /*
- * fail every job in flight (timeout, fault, or a job that was never kicked): with @fctx (1 + the faulting
- * context) the jobs of that context get -EFAULT, the others -ECANCELED (the recovery drops them); else the
- * oldest gets @err and the rest @rest
+ * fail every job in flight (timeout, fault, or a job that was never kicked):
+ * with @fctx (1 + the faulting context) the jobs of that context get -EFAULT,
+ * the others -ECANCELED (the recovery drops them); else the oldest gets @err
+ * and the rest @rest
  */
 static void g4p_fail_inflight(struct g4p *g, int err, int rest, int fctx)
 {
@@ -661,7 +762,12 @@ static void g4p_fail_inflight(struct g4p *g, int err, int rest, int fctx)
 		f = NULL;
 		if (g->fq_tail != g->fq_head) {
 			f = g->fq[g->fq_tail % G4P_FQ];
-			e = fctx ? (g->fq_ctx[g->fq_tail % G4P_FQ] + 1 == fctx ? -EFAULT : -ECANCELED) : err;
+			if (!fctx)
+				e = err;
+			else if (g->fq_ctx[g->fq_tail % G4P_FQ] + 1 == fctx)
+				e = -EFAULT;
+			else
+				e = -ECANCELED;
 			g->fq[g->fq_tail % G4P_FQ] = NULL;
 			g->fq_tail++;
 		}
@@ -678,13 +784,15 @@ static void g4p_fail_inflight(struct g4p *g, int err, int rest, int fctx)
 #define G4P_TIMEOUT_MS		1000
 
 /*
- * 8.83: a faulted job never completes; the BIF fault status is read this often while jobs are in flight to fail it
- * early. re/GPU-RECOVERY.md: brkosebay saw a tight poll of these registers during a job freeze the SoC (single reads
+ * 8.83: a faulted job never completes; the BIF fault status is read this often
+ * while jobs are in flight to fail it early. re/GPU-RECOVERY.md: brkosebay saw
+ * a tight poll of these registers during a job freeze the SoC (single reads
  * were safe); 0 reads them only once, at the job's timeout.
  */
 static unsigned int fault_poll_ms = 20;
 module_param(fault_poll_ms, uint, 0644);
-MODULE_PARM_DESC(fault_poll_ms, "BIF fault check period while compute jobs are in flight, ms (default 20; 0 = only at the timeout)");
+MODULE_PARM_DESC(fault_poll_ms,
+		 "BIF fault check period while compute jobs are in flight, ms (default 20; 0 = only at the timeout)");
 
 static unsigned long g4p_poll_delay(struct g4p *g)
 {
@@ -718,7 +826,10 @@ static void g4p_timeout_work(struct work_struct *w)
 	if (g->fq_tail == g->fq_head)
 		goto out;
 	expired = !time_before(jiffies, g->fq_deadline);
-	/* 8.80/8.83: a job that faulted never completes; the BIF fault status names its context */
+	/*
+	 * 8.80/8.83: a job that faulted never completes; the BIF fault status
+	 * names its context
+	 */
 	if (expired || READ_ONCE(fault_poll_ms))
 		fctx = g4p_boot_mmu_fault(g);
 	if (!fctx && !expired) {
@@ -731,7 +842,10 @@ static void g4p_timeout_work(struct work_struct *w)
 		g4p_boot_job_dbg(g, g->fq_job[i % G4P_FQ] + 1);
 	}
 	if (g4p_recovery_on()) {
-		/* re/GPU-RECOVERY.md: the core stops first; only then may user space reuse the jobs' buffers */
+		/*
+		 * re/GPU-RECOVERY.md: the core stops first; only then may user
+		 * space reuse the jobs' buffers
+		 */
 		g4p_recover_locked(g, fctx ? "compute job faulted" : "compute job timed out");
 		g4p_fail_inflight(g, -ETIMEDOUT, -ECANCELED, fctx);
 	} else {
@@ -742,7 +856,10 @@ out:
 	mutex_unlock(&g->lock);
 }
 
-/* the fence to wait for before submitting: the oldest if all slots are busy, or (all) the newest; referenced */
+/*
+ * the fence to wait for before submitting: the oldest if all slots are busy, or
+ * (all) the newest; referenced
+ */
 static struct dma_fence *g4p_wait_target(struct g4p *g, bool all)
 {
 	struct dma_fence *f = NULL;
@@ -764,8 +881,9 @@ static void g4p_idle_work(struct work_struct *w)
 }
 
 /*
- * 8.79: only STREAM records (the CDM control stream, run by the CDM in the file's own context) unless raw_jobs:
- * HEAP writes anywhere in the pool, CMD fields are dereferenced by the firmware in its own context, REG writes
+ * 8.79: only STREAM records (the CDM control stream, run by the CDM in the
+ * file's own context) unless raw_jobs: HEAP writes anywhere in the pool, CMD
+ * fields are dereferenced by the firmware in its own context, REG writes
  * MCU_FENCE. Full parsing is g4p_c8_job's; this only checks the record types.
  */
 static bool g4p_job_stream_only(const void *img, size_t size)
@@ -815,8 +933,9 @@ static int g4p_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		goto out_img;
 	}
 	/*
-	 * 8.69: up to G4P_FQ jobs in flight. An async submit waits only while every slot is busy; a synchronous one
-	 * waits for everything in flight (it reads its own result back directly).
+	 * 8.69: up to G4P_FQ jobs in flight. An async submit waits only while
+	 * every slot is busy; a synchronous one waits for everything in flight
+	 * (it reads its own result back directly).
 	 */
 	for (;;) {
 		prev = g4p_wait_target(g, !async);
@@ -831,9 +950,18 @@ static int g4p_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 	ret = g4p_pool_get_locked(g);
 	if (!ret)
 		ret = g4p_ensure_booted_locked(g);
-	/* R5: the file's address space in a hardware slot of this boot (CAT_BASE[slot] loaded before the kick) */
-	while (!ret && (ret = g4p_boot_ctx_bind(g, ((struct g4p_file *)file->driver_priv)->ctx)) == -EAGAIN) {
-		/* 8.84: all seven slots have jobs in flight: wait for them, then bind again */
+	/*
+	 * R5: the file's address space in a hardware slot of this boot
+	 * (CAT_BASE[slot] loaded before the kick)
+	 */
+	while (!ret) {
+		ret = g4p_boot_ctx_bind(g, g4p_file_ctx(file));
+		if (ret != -EAGAIN)
+			break;
+		/*
+		 * 8.84: all seven slots have jobs in flight: wait for them,
+		 * then bind again
+		 */
 		mutex_unlock(&g->lock);
 		ret = 0;
 		while (!ret && (prev = g4p_wait_target(g, true))) {
@@ -846,24 +974,30 @@ static int g4p_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		if (!ret)
 			ret = g4p_ensure_booted_locked(g);
 	}
-	g->job_ctx = ((struct g4p_file *)file->driver_priv)->ctx;
+	g->job_ctx = g4p_file_ctx(file);
 	if (!ret && async) {
-		struct dma_fence *f = kzalloc(sizeof(*f), GFP_KERNEL);
+		struct dma_fence *f = kzalloc_obj(*f, GFP_KERNEL);
 
 		if (!f) {
 			ret = -ENOMEM;
 		} else {
-			dma_fence_init(f, &g4p_fence_ops, &g->fence_lock, g->fence_ctx, ++g->fence_seq);
+			dma_fence_init(f, &g4p_fence_ops, &g->fence_lock,
+				       g->fence_ctx, ++g->fence_seq);
 			g->job_img = img;
 			g->job_img_size = a->job_size;
 			g->job_async = true;
 			spin_lock_irq(&g->fence_lock);
 			if (g->fq_head - g->fq_tail >= G4P_INFLIGHT) {
-				ret = -EBUSY;	/* raced with another submitter: user space retries */
+				/*
+				 * raced with another submitter: user space
+				 * retries
+				 */
+				ret = -EBUSY;
 			} else {
 				g->fq_job[g->fq_head % G4P_FQ] = g4p_boot_next_job(g);
 				g->fq_ctx[g->fq_head % G4P_FQ] = g->job_ctx;
-				g->fq[g->fq_head % G4P_FQ] = dma_fence_get(f);	/* before the kick: the IRQ may come */
+				/* before the kick: the IRQ may come */
+				g->fq[g->fq_head % G4P_FQ] = dma_fence_get(f);
 				g->fq_head++;
 			}
 			spin_unlock_irq(&g->fence_lock);
@@ -877,7 +1011,8 @@ static int g4p_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 				dma_fence_set_error(f, ret);	/* not queued: signal it here */
 				dma_fence_signal(f);
 			} else if (ret) {
-				g4p_fail_inflight(g, ret, ret, 0);	/* queued but never kicked */
+				/* queued but never kicked */
+				g4p_fail_inflight(g, ret, ret, 0);
 			} else {
 				g4p_drm_irq(g);	/* very short jobs: already done */
 				if (!delayed_work_pending(&g->timeout_work))
@@ -897,8 +1032,9 @@ static int g4p_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 			if (!ret)	/* its write-back job, same context (8.78) */
 				ret = g4p_flush_unmap_locked(g);
 			a->status = ret ? 1 : 0;
+			/* the next submit boots again */
 			if (ret)
-				g4p_recover_locked(g, "compute job did not finish");	/* the next submit boots again */
+				g4p_recover_locked(g, "compute job did not finish");
 			ret = 0;
 		}
 	}
@@ -915,21 +1051,26 @@ out_sync:
 }
 
 /*
- * 9.63: a render of another address space than the boot's renders so far, in a boot whose renders began with one
- * process (g4pvk) and continue with another (Zink), faults in the 3D stage (a read of address 0) on the new process's
- * first render; after a fresh boot it does not. Until the firmware state behind it is known, such a switch powers the
- * idle GPU off first (the next submit boots again, ~10 ms).
+ * 9.63: a render of another address space than the boot's renders so far, in a
+ * boot whose renders began with one process (g4pvk) and continue with another
+ * (Zink), faults in the 3D stage (a read of address 0) on the new process's
+ * first render; after a fresh boot it does not. Until the firmware state behind
+ * it is known, such a switch powers the idle GPU off first (the next submit
+ * boots again, ~10 ms).
  */
 static bool render_switch_reboot = true;
 module_param(render_switch_reboot, bool, 0644);
-MODULE_PARM_DESC(render_switch_reboot, "power-cycle the idle GPU when renders switch to another address space (default 1)");
+MODULE_PARM_DESC(render_switch_reboot,
+		 "power-cycle the idle GPU when renders switch to another address space (default 1)");
 
-/* 9.09: one render pass of the file's address space, synchronous (g4p_render.c) */
+/*
+ * 9.09: one render pass of the file's address space, synchronous (g4p_render.c)
+ */
 static int g4p_ioctl_submit_render(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct g4p *g = to_g4p(drm);
 	struct drm_apple_g4p_submit_render *a = data;
-	unsigned int ctx = ((struct g4p_file *)file->driver_priv)->ctx;
+	unsigned int ctx = g4p_file_ctx(file);
 	void *ta, *td = NULL;
 	u32 timeout_ms;
 	struct dma_fence *prev;
@@ -939,8 +1080,13 @@ static int g4p_ioctl_submit_render(struct drm_device *drm, void *data, struct dr
 		return -EPERM;
 	if (a->flags & ~APPLE_G4P_RENDER_TIMEOUT)
 		return -EINVAL;
-	/* 9.69: large renders (GLES3.1 draw_indirect 500 x 500 grids) took longer than the fixed 2 s */
-	timeout_ms = a->flags & APPLE_G4P_RENDER_TIMEOUT ? clamp(a->timeout_ms, 100U, 10000U) : 2000;
+	/*
+	 * 9.69: large renders (GLES3.1 draw_indirect 500 x 500 grids) took
+	 * longer than the fixed 2 s
+	 */
+	timeout_ms = a->flags & APPLE_G4P_RENDER_TIMEOUT ?
+			     clamp(a->timeout_ms, 100U, 10000U) :
+			     2000;
 	ta = memdup_user(u64_to_user_ptr(a->ta_cmd), APPLE_G4P_TA_CMD_SIZE);
 	if (IS_ERR(ta))
 		return PTR_ERR(ta);
@@ -963,7 +1109,9 @@ static int g4p_ioctl_submit_render(struct drm_device *drm, void *data, struct dr
 		const unsigned int last = g4p_render_ctx(g);
 
 		if (last && last != ctx) {
-			dev_info(g->dev, "renders switch from address space %u to %u: fresh boot\n", last, ctx);
+			dev_info(g->dev,
+				 "renders switch from address space %u to %u: fresh boot\n",
+				last, ctx);
 			g4p_idle_off_locked(g);
 		}
 	}
@@ -974,7 +1122,9 @@ static int g4p_ioctl_submit_render(struct drm_device *drm, void *data, struct dr
 	if (!ret)
 		ret = g4p_render_submit(g, ctx, ta, td, timeout_ms, &a->status, &a->elapsed_us);
 	if (!ret && a->status)
-		g4p_recover_locked(g, a->status == 2 ? "render: 3D did not finish" : "render: TA did not finish");
+		g4p_recover_locked(g, a->status == 2 ?
+					      "render: 3D did not finish" :
+					      "render: TA did not finish");
 	if (g4p_idle_delay_ms(g) && g->boot)
 		mod_delayed_work(system_wq, &g->idle_work, msecs_to_jiffies(g4p_idle_delay_ms(g)));
 	mutex_unlock(&g->lock);
@@ -993,13 +1143,14 @@ static const struct drm_ioctl_desc g4p_ioctls[] = {
 };
 
 /*
- * R5 (8.77): each open file gets its own GPU address space 1..G4P_NR_VM - 1 (0 is the kernel's); 8.84: it is
- * loaded into one of the firmware's seven memory context slots when the file submits
+ * R5 (8.77): each open file gets its own GPU address space 1..G4P_NR_VM - 1 (0
+ * is the kernel's); 8.84: it is loaded into one of the firmware's seven memory
+ * context slots when the file submits
  */
 static int g4p_drm_open(struct drm_device *drm, struct drm_file *file)
 {
 	struct g4p *g = to_g4p(drm);
-	struct g4p_file *gf = kzalloc(sizeof(*gf), GFP_KERNEL);
+	struct g4p_file *gf = kzalloc_obj(*gf, GFP_KERNEL);
 	unsigned int c;
 
 	if (!gf)
@@ -1019,8 +1170,9 @@ static int g4p_drm_open(struct drm_device *drm, struct drm_file *file)
 }
 
 /*
- * after the file's handles are gone (drm_gem_release runs first). Buffers can outlive them (CPU mappings):
- * unmap whatever is still mapped in this context now, so that a later owner of the number cannot reach them.
+ * after the file's handles are gone (drm_gem_release runs first). Buffers can
+ * outlive them (CPU mappings): unmap whatever is still mapped in this context
+ * now, so that a later owner of the number cannot reach them.
  */
 static void g4p_drm_postclose(struct drm_device *drm, struct drm_file *file)
 {
@@ -1060,7 +1212,11 @@ static void g4p_drm_postclose(struct drm_device *drm, struct drm_file *file)
 	g4p_boot_ctx_detach(g, gf->ctx);
 	clear_bit(gf->ctx, &g->ctx_used);
 	mutex_unlock(&g->lock);
-	{	/* their buffer references: dropped outside the lock (the last one frees the buffer, which locks) */
+	/*
+	 * their buffer references: dropped outside the lock (the last one
+	 * frees the buffer, which locks)
+	 */
+	{
 		struct g4p_map *m, *mt;
 
 		list_for_each_entry_safe(m, mt, &dead, node) {
@@ -1074,11 +1230,14 @@ static void g4p_drm_postclose(struct drm_device *drm, struct drm_file *file)
 DEFINE_DRM_GEM_FOPS(g4p_drm_fops);
 
 /*
- * 9.15: PRIME import (a scanout buffer of the display driver as a render target): one contiguous DMA segment,
- * mapped into an address space with VM_BIND; no CPU mapping through this driver
+ * 9.15: PRIME import (a scanout buffer of the display driver as a render
+ * target): one contiguous DMA segment, mapped into an address space with
+ * VM_BIND; no CPU mapping through this driver
  */
-static struct drm_gem_object *g4p_gem_prime_import_sg_table(struct drm_device *drm, struct dma_buf_attachment *attach,
-							    struct sg_table *sgt)
+static struct drm_gem_object *
+g4p_gem_prime_import_sg_table(struct drm_device *drm,
+			      struct dma_buf_attachment *attach,
+			      struct sg_table *sgt)
 {
 	struct g4p_gem *bo;
 	struct scatterlist *sg;
@@ -1095,7 +1254,7 @@ static struct drm_gem_object *g4p_gem_prime_import_sg_table(struct drm_device *d
 	}
 	if (next - sg_dma_address(sgt->sgl) < size || !IS_ALIGNED(sg_dma_address(sgt->sgl), SZ_4K))
 		return ERR_PTR(-EINVAL);
-	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	bo = kzalloc_obj(*bo, GFP_KERNEL);
 	if (!bo)
 		return ERR_PTR(-ENOMEM);
 	bo->separate = true;
@@ -1108,7 +1267,10 @@ static struct drm_gem_object *g4p_gem_prime_import_sg_table(struct drm_device *d
 }
 
 static const struct drm_driver g4p_drm_driver = {
-	/* 2026-11-29: timeline syncobjs (the Vulkan driver's timeline semaphores, exportable) */
+	/*
+	 * 2026-11-29: timeline syncobjs (the Vulkan driver's timeline
+	 * semaphores, exportable)
+	 */
 	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.open = g4p_drm_open,
 	.postclose = g4p_drm_postclose,

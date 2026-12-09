@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple A8 (T7000) GPU "G4P" (PowerVR Rogue, GX6450 class): power layer and core ID.
+ * Apple A8 (T7000) GPU "G4P" (PowerVR Rogue, GX6450 class): power layer and
+ * core ID.
  *
- * Milestones M0-M2 of the bring-up (linux-on-iphone6 re/GPU-DRIVER.md): bind without touching the
- * hardware, power the GPU up on request (PMGR ps_gfx through genpd, fabric bridges 10/11, the Fender
- * power controller), and read the Rogue core ID.
+ * Milestones M0-M2 of the bring-up (linux-on-iphone6 re/GPU-DRIVER.md): bind
+ * without touching the hardware, power the GPU up on request (PMGR ps_gfx
+ * through genpd, fabric bridges 10/11, the Fender power controller), and read
+ * the Rogue core ID.
  *
- * Any Rogue register read hangs the SoC while PMGR MiscACG (auto clock gating, 0x20e032000) is 0. iBoot
- * clears it before hand-off and XNU's ApplePMGR::enableACG sets it again; nothing on the Linux boot path
- * does (re/GPU-BRINGUP.md 8.19, 8.20). Until PMGR/SoC init owns it, this driver sets it before the first
- * RGX access, and refuses RGX access when the "misc-acg" range is missing. So:
- *  - nothing is written at probe; power-up only through debugfs, and only with experimental=1;
- *  - at power-up: MiscACG on, ps_gfx, bridges, Fender wake, then CORE_REVISION / CORE_ID as AGX probe;
+ * Any Rogue register read hangs the SoC while PMGR MiscACG (auto clock gating,
+ * 0x20e032000) is 0. iBoot clears it before hand-off and XNU's
+ * ApplePMGR::enableACG sets it again; nothing on the Linux boot path does
+ * (re/GPU-BRINGUP.md 8.19, 8.20). Until PMGR/SoC init owns it, this driver sets
+ * it before the first RGX access, and refuses RGX access when the "misc-acg"
+ * range is missing. So:
+ *  - nothing is written at probe; power-up only through debugfs, and only with
+ *    experimental=1;
+ *  - at power-up: MiscACG on, ps_gfx, bridges, Fender wake, then CORE_REVISION
+ *    / CORE_ID as AGX probe;
  *  - a power-up that fails is always undone.
  */
 
@@ -39,16 +45,23 @@
 
 static bool experimental;
 module_param(experimental, bool, 0444);
-MODULE_PARM_DESC(experimental, "allow GPU power-up through debugfs (the sequence is not complete yet)");
+MODULE_PARM_DESC(experimental,
+		 "allow GPU power-up through debugfs (the sequence is not complete yet)");
 
 static unsigned int fw_irq;
 module_param(fw_irq, uint, 0444);
-MODULE_PARM_DESC(fw_irq, "AIC IRQ number of the firmware interrupt when the DT has none (bring-up; 0x86 on T7000)");
+MODULE_PARM_DESC(fw_irq,
+		 "AIC IRQ number of the firmware interrupt when the DT has none (bring-up; 0x86 on T7000)");
 
-/* bring-up fallback for images whose GPU node has no interrupts property: map AIC_IRQ fw_irq ourselves */
+/*
+ * bring-up fallback for images whose GPU node has no interrupts property: map
+ * AIC_IRQ fw_irq ourselves
+ */
 static int g4p_irq_from_param(struct device *dev, unsigned int fw_irq)
 {
-	struct of_phandle_args spec = { .args_count = 3, .args = { 0 /* AIC_IRQ */, fw_irq, IRQ_TYPE_LEVEL_HIGH } };
+	struct of_phandle_args spec = { .args_count = 3,
+					.args = { 0 /* AIC_IRQ */, fw_irq,
+						  IRQ_TYPE_LEVEL_HIGH } };
 	int irq;
 
 	spec.np = of_find_compatible_node(NULL, NULL, "apple,aic");
@@ -58,13 +71,16 @@ static int g4p_irq_from_param(struct device *dev, unsigned int fw_irq)
 	of_node_put(spec.np);
 	if (!irq)
 		return -EINVAL;
-	dev_info(dev, "no interrupt in the DT: using AIC IRQ 0x%x (module parameter) as virq %d\n", fw_irq, irq);
+	dev_info(dev,
+		 "no interrupt in the DT: using AIC IRQ 0x%x (module parameter) as virq %d\n",
+		fw_irq, irq);
 	return irq;
 }
 
 static unsigned int sw_irq;
 module_param(sw_irq, uint, 0444);
-MODULE_PARM_DESC(sw_irq, "AIC IRQ number of the firmware's software interrupt when the DT has none (bring-up; 0x8a on T7000, SW_CLR at AIC + 0x4090)");
+MODULE_PARM_DESC(sw_irq,
+		 "AIC IRQ number of the firmware's software interrupt when the DT has none (bring-up; 0x8a on T7000, SW_CLR at AIC + 0x4090)");
 
 static bool read_id = true;
 module_param(read_id, bool, 0644);
@@ -73,28 +89,35 @@ MODULE_PARM_DESC(read_id, "read the Rogue core ID at power-up (needs the misc-ac
 /* re/GPU-RECOVERY.md */
 static bool recovery = true;
 module_param(recovery, bool, 0644);
-MODULE_PARM_DESC(recovery, "hardened hang / fault recovery (default 1): IRQ off, Fender stop checked, GPU memory kept if the core does not stop; 0 = the old unconditional power-off");
+MODULE_PARM_DESC(recovery,
+		 "hardened hang / fault recovery (default 1): IRQ off, Fender stop checked, GPU memory kept if the core does not stop; 0 = the old unconditional power-off");
 
 static unsigned int off_ms = 10;
 module_param(off_ms, uint, 0644);
-MODULE_PARM_DESC(off_ms, "minimum time the GPU stays powered off before the next power-up, in ms (default 10)");
+MODULE_PARM_DESC(off_ms,
+		 "minimum time the GPU stays powered off before the next power-up, in ms (default 10)");
 
 static unsigned int max_boot_failures = 3;
 module_param(max_boot_failures, uint, 0644);
-MODULE_PARM_DESC(max_boot_failures, "firmware boots without an alive event in a row before the GPU is given up (until debugfs recover; default 3)");
+MODULE_PARM_DESC(max_boot_failures,
+		 "firmware boots without an alive event in a row before the GPU is given up (until debugfs recover; default 3)");
 
 /*
- * GPU clock (2026-12-03): the Fender perf state is the GFX DVFM table index (re/GPU-BRINGUP.md 8.4 / 8.12: c200
- * [23:16] mirrors the Fender request); ADT perf-states 1..3 = 365 / 450 / 500 MHz at the fused 872 / 897 / 913 mV,
- * which PMGR's DVFM hardware sets over DWI by itself (8.11 test B: BUCK1 0x57 at state 1). iOS's kernel requests
- * only 1 (firmware boot) and 0 (off); run-time changes on iOS are the firmware's own DVFS, which never left state
- * 1 under our load. perf_state picks the state every wake requests (default 3 since 2026-12-03: full GLES3 / 3.1
- * samples at 500 MHz showed no regression); a thermal zone caps it (cooling device).
+ * GPU clock (2026-12-03): the Fender perf state is the GFX DVFM table index
+ * (re/GPU-BRINGUP.md 8.4 / 8.12: c200 [23:16] mirrors the Fender request); ADT
+ * perf-states 1..3 = 365 / 450 / 500 MHz at the fused 872 / 897 / 913 mV, which
+ * PMGR's DVFM hardware sets over DWI by itself (8.11 test B: BUCK1 0x57 at
+ * state 1). iOS's kernel requests only 1 (firmware boot) and 0 (off); run-time
+ * changes on iOS are the firmware's own DVFS, which never left state 1 under
+ * our load. perf_state picks the state every wake requests (default 3 since
+ * 2026-12-03: full GLES3 / 3.1 samples at 500 MHz showed no regression); a
+ * thermal zone caps it (cooling device).
  */
 #define G4P_PERF_MAX	3
 static unsigned int perf_state = 3;
 module_param(perf_state, uint, 0644);
-MODULE_PARM_DESC(perf_state, "GPU clock: Fender perf state each power-up requests, 1 = 365 MHz, 2 = 450, 3 = 500 (default); capped by thermal zones (GPU cooling device)");
+MODULE_PARM_DESC(perf_state,
+		 "GPU clock: Fender perf state each power-up requests, 1 = 365 MHz, 2 = 450, 3 = 500 (default); capped by thermal zones (GPU cooling device)");
 
 u32 g4p_perf_target(struct g4p *g)
 {
@@ -108,12 +131,17 @@ bool g4p_recovery_on(void)
 	return READ_ONCE(recovery);
 }
 
-/* ------------------------------------------------------------------------------------------------ */
+/*
+ * ------------------------------------------------------------------------------------------------
+ */
 /* power layer */
 
 static void g4p_bridges(struct g4p *g)
 {
-	/* ApplePMGR::_configureBridge on every GFX power-on: bridge 10, then bridge 11 (ADT bridge-settings) */
+	/*
+	 * ApplePMGR::_configureBridge on every GFX power-on: bridge 10, then
+	 * bridge 11 (ADT bridge-settings)
+	 */
 	writel(g->bridge10_cfg[1], g->bridge10 + g->bridge10_cfg[0]);
 	for (int i = 0; i < G4P_BRIDGE11_WORDS; i++)
 		writel(g->bridge11_cfg[i], g->bridge11 + 4 * i);
@@ -124,12 +152,15 @@ static int g4p_fender_perf(struct g4p *g, u32 val)
 	u32 v;
 
 	writel(val, g->fender + FNDR_PERF_CTL);
-	return readl_poll_timeout(g->fender + FNDR_PERF_CTL, v, !(v & FNDR_PERF_CTL_BUSY), 10, FNDR_TIMEOUT_US);
+	return readl_poll_timeout(g->fender + FNDR_PERF_CTL, v,
+				  !(v & FNDR_PERF_CTL_BUSY), 10,
+				  FNDR_TIMEOUT_US);
 }
 
 /*
- * Apple's setGPCPerformanceState(s) (8.11): wait for no request pending (the firmware's own may be), request s, wait
- * for the acknowledge and check the state. Fender only. For the GPC boot (g4p_boot.c): 0, then the target state,
+ * Apple's setGPCPerformanceState(s) (8.11): wait for no request pending (the
+ * firmware's own may be), request s, wait for the acknowledge and check the
+ * state. Fender only. For the GPC boot (g4p_boot.c): 0, then the target state,
  * makes the Fender replay its script.
  */
 int g4p_fender_request(struct g4p *g, u32 state)
@@ -137,7 +168,9 @@ int g4p_fender_request(struct g4p *g, u32 state)
 	u32 v;
 	int ret;
 
-	ret = readl_poll_timeout(g->fender + FNDR_PERF_CTL, v, !(v & FNDR_PERF_CTL_BUSY), 10, FNDR_TIMEOUT_US);
+	ret = readl_poll_timeout(g->fender + FNDR_PERF_CTL, v,
+				 !(v & FNDR_PERF_CTL_BUSY), 10,
+				 FNDR_TIMEOUT_US);
 	if (!ret)
 		ret = g4p_fender_perf(g, FNDR_PERF_CTL_BUSY | state);
 	if (!ret && (readl(g->fender + FNDR_PERF_CTL) & 0xf) != state)
@@ -147,7 +180,10 @@ int g4p_fender_request(struct g4p *g, u32 state)
 	return ret;
 }
 
-/* ProbeConfig::powerOn: empty script, sleep timer control, perf state 1, wait for the request to clear */
+/*
+ * ProbeConfig::powerOn: empty script, sleep timer control, perf state 1, wait
+ * for the request to clear
+ */
 static int g4p_fender_wake(struct g4p *g)
 {
 	int ret;
@@ -160,7 +196,10 @@ static int g4p_fender_wake(struct g4p *g)
 	return ret;
 }
 
-/* XNU ApplePMGR::enableACG(true), PMGR part: the Rogue register bus needs it (re/GPU-BRINGUP.md 8.20) */
+/*
+ * XNU ApplePMGR::enableACG(true), PMGR part: the Rogue register bus needs it
+ * (re/GPU-BRINGUP.md 8.20)
+ */
 static void g4p_misc_acg(struct g4p *g)
 {
 	u32 v = readl(g->misc_acg);
@@ -168,14 +207,18 @@ static void g4p_misc_acg(struct g4p *g)
 	if (v & PMGR_MISC_ACG_EN)
 		return;
 	writel(v | PMGR_MISC_ACG_EN, g->misc_acg);
-	dev_info(g->dev, "PMGR MiscACG was off (0x%08x), enabled (0x%08x)\n", v, readl(g->misc_acg));
+	dev_info(g->dev, "PMGR MiscACG was off (0x%08x), enabled (0x%08x)\n", v,
+		 readl(g->misc_acg));
 }
 
 static void g4p_read_id(struct g4p *g)
 {
 	unsigned long major, minor;
 
-	/* as AGX readChipInfo: 32-bit reads, CORE_REVISION then CORE_ID, straight after the wake */
+	/*
+	 * as AGX readChipInfo: 32-bit reads, CORE_REVISION then CORE_ID,
+	 * straight after the wake
+	 */
 	g->core_rev = readl(g->rgx + RGX_CR_CORE_REVISION);
 	g->core_id = readl(g->rgx + RGX_CR_CORE_ID);
 	g->have_id = true;
@@ -184,14 +227,17 @@ static void g4p_read_id(struct g4p *g)
 	dev_info(g->dev, "core revision 0x%08x (major %lu minor %lu maint %lu) id 0x%08x (%lu)\n",
 		 g->core_rev, major, minor, FIELD_GET(GENMASK(7, 0), g->core_rev), g->core_id,
 		 FIELD_GET(GENMASK(15, 8), g->core_id));
-	if (major != 3 || (minor != 8 && minor != 10))	/* AGX G4P_B0 readChipInfo accepts 3.8 and 3.10 */
+	/* AGX G4P_B0 readChipInfo accepts 3.8 and 3.10 */
+	if (major != 3 || (minor != 8 && minor != 10))
 		dev_warn(g->dev, "unexpected core revision\n");
 }
 
 /*
- * The core to Fender state 0 (Apple's setGPCPerformanceState(0), 8.11): no request may be pending first (Apple
- * waits up to 30 s; brkosebay 100 ms), then the request, then its acknowledge, and state 0 read back. One more try
- * 10 ms later. Fender registers only: no RGX access, so a hung or crashed core stops the same way.
+ * The core to Fender state 0 (Apple's setGPCPerformanceState(0), 8.11): no
+ * request may be pending first (Apple waits up to 30 s; brkosebay 100 ms), then
+ * the request, then its acknowledge, and state 0 read back. One more try 10 ms
+ * later. Fender registers only: no RGX access, so a hung or crashed core stops
+ * the same way.
  */
 static int g4p_fender_stop(struct g4p *g)
 {
@@ -201,24 +247,35 @@ static int g4p_fender_stop(struct g4p *g)
 	for (unsigned int i = 0; i < 2 && ret; i++) {
 		if (i)
 			usleep_range(10000, 11000);
-		if (readl_poll_timeout(g->fender + FNDR_PERF_CTL, v, !(v & FNDR_PERF_CTL_BUSY), 10, FNDR_TIMEOUT_US))
-			continue;	/* an earlier request (the firmware's own) is still pending */
+		if (readl_poll_timeout(g->fender + FNDR_PERF_CTL, v,
+				       !(v & FNDR_PERF_CTL_BUSY), 10,
+				       FNDR_TIMEOUT_US))
+			/*
+			 * an earlier request (the firmware's own) is still
+			 * pending
+			 */
+			continue;
 		ret = g4p_fender_perf(g, FNDR_PERF_CTL_BUSY | 0);
 		v = readl(g->fender + FNDR_PERF_CTL);
 		if (!ret && (v & 0xf))
 			ret = -EIO;	/* acknowledged, but not in state 0 */
 	}
 	if (ret)
-		dev_err(g->dev, "Fender: state 0 not reached (perf ctl 0x%08x next 0x%08x ctrl 0x%08x)\n",
-			readl(g->fender + FNDR_PERF_CTL), readl(g->fender + FNDR_PERF_NEXT), readl(g->fender + FNDR_CTRL));
+		dev_err(g->dev,
+			"Fender: state 0 not reached (perf ctl 0x%08x next 0x%08x ctrl 0x%08x)\n",
+			readl(g->fender + FNDR_PERF_CTL),
+			readl(g->fender + FNDR_PERF_NEXT),
+			readl(g->fender + FNDR_CTRL));
 	return ret;
 }
 
 /*
- * re/GPU-RECOVERY.md: the core did not stop. As Apple (it panics: "GPC state transition is stuck") and brkosebay's
- * t7000_stuck(): leave the GPU as it is. The META may still run and DMA into its page tables, image and job memory,
- * so none of it is freed; ps_gfx keeps its reference (a pending transition left behind crashed the phone, 8.9); no
- * kick reaches the firmware. Only debugfs "recover" (a new Fender stop) or a reboot ends it.
+ * re/GPU-RECOVERY.md: the core did not stop. As Apple (it panics: "GPC state
+ * transition is stuck") and brkosebay's t7000_stuck(): leave the GPU as it is.
+ * The META may still run and DMA into its page tables, image and job memory, so
+ * none of it is freed; ps_gfx keeps its reference (a pending transition left
+ * behind crashed the phone, 8.9); no kick reaches the firmware. Only debugfs
+ * "recover" (a new Fender stop) or a reboot ends it.
  */
 static void g4p_wedge_locked(struct g4p *g, const char *why)
 {
@@ -226,7 +283,9 @@ static void g4p_wedge_locked(struct g4p *g, const char *why)
 		return;
 	g->wedged = true;
 	g4p_boot_quiesce(g);	/* the boot's alive flag off: every kick path refuses */
-	dev_err(g->dev, "%s: GPU left powered with its memory until debugfs recover or a reboot\n", why);
+	dev_err(g->dev,
+		"%s: GPU left powered with its memory until debugfs recover or a reboot\n",
+		why);
 }
 
 static void g4p_power_off_locked(struct g4p *g)
@@ -234,7 +293,10 @@ static void g4p_power_off_locked(struct g4p *g)
 	if (!g->powered || g->wedged)
 		return;
 	if (READ_ONCE(recovery)) {
-		/* the handler reads RGX: off before the core goes, and wait for one that runs */
+		/*
+		 * the handler reads RGX: off before the core goes, and wait for
+		 * one that runs
+		 */
 		g4p_boot_irq_off(g);
 		if (g4p_fender_stop(g)) {
 			g4p_wedge_locked(g, "power-off");
@@ -245,7 +307,10 @@ static void g4p_power_off_locked(struct g4p *g)
 			dev_warn(g->dev, "Fender: power-down request not acknowledged\n");
 		g4p_boot_irq_off(g);	/* before the power goes: the handler reads RGX */
 	}
-	/* TODO (8.12): turn GFX DVFM off as gpuprobe "off" does; a stuck transition left on crashes the SoC */
+	/*
+	 * TODO (8.12): turn GFX DVFM off as gpuprobe "off" does; a stuck
+	 * transition left on crashes the SoC
+	 */
 	pm_runtime_put_sync(g->dev);
 	g->powered = false;
 	g->off_at = jiffies;
@@ -262,13 +327,15 @@ static int g4p_power_on_locked(struct g4p *g)
 		return 0;
 	if (g->wedged)
 		return -EIO;
-	if (g->off_at && READ_ONCE(off_ms)) {	/* brkosebay: the domain stays off a while (gate_off_ms = 10) */
+	/* brkosebay: the domain stays off a while (gate_off_ms = 10) */
+	if (g->off_at && READ_ONCE(off_ms)) {
 		unsigned long until = g->off_at + msecs_to_jiffies(min(READ_ONCE(off_ms), 1000U));
 
 		if (time_before(jiffies, until))
 			msleep(jiffies_to_msecs(until - jiffies) + 1);
 	}
-	ret = pm_runtime_resume_and_get(g->dev);	/* ps_gfx: target 0xf, wait for actual (genpd) */
+	/* ps_gfx: target 0xf, wait for actual (genpd) */
+	ret = pm_runtime_resume_and_get(g->dev);
 	if (ret)
 		return ret;
 	g->powered = true;
@@ -279,21 +346,25 @@ static int g4p_power_on_locked(struct g4p *g)
 	if (!ret && read_id && g->misc_acg)
 		g4p_read_id(g);
 	else if (!ret && read_id)
-		dev_warn(g->dev, "no misc-acg range: not reading RGX (it hangs the SoC with MiscACG off)\n");
+		dev_warn(g->dev,
+			 "no misc-acg range: not reading RGX (it hangs the SoC with MiscACG off)\n");
 	if (ret) {
 		dev_err(g->dev, "Fender: wake request not acknowledged (perf ctl 0x%08x)\n",
 			readl(g->fender + FNDR_PERF_CTL));
 		g4p_power_off_locked(g);
 		return ret;
 	}
-	dev_info(g->dev, "powered up: Fender ctrl 0x%08x perf 0x%08x next 0x%08x\n",
-		 readl(g->fender + FNDR_CTRL), readl(g->fender + FNDR_PERF_CTL), readl(g->fender + FNDR_PERF_NEXT));
+	dev_info(g->dev,
+		 "powered up: Fender ctrl 0x%08x perf 0x%08x next 0x%08x\n",
+		 readl(g->fender + FNDR_CTRL), readl(g->fender + FNDR_PERF_CTL),
+		 readl(g->fender + FNDR_PERF_NEXT));
 	return 0;
 }
 
 /*
- * GPC boot: the firmware's AIC software interrupt (GPU-BRINGUP 1.7, 9.70). Its SW_SET bit stays until the host
- * clears it in SW_CLR (the AIC driver does not). Memory only after that: the core may be off.
+ * GPC boot: the firmware's AIC software interrupt (GPU-BRINGUP 1.7, 9.70). Its
+ * SW_SET bit stays until the host clears it in SW_CLR (the AIC driver does
+ * not). Memory only after that: the core may be off.
  */
 static irqreturn_t g4p_sw_irq_handler(int irq, void *data)
 {
@@ -310,7 +381,10 @@ static irqreturn_t g4p_sw_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* firmware -> host: META slave-port trigger 2 on AIC 0x86 (GPU-BRINGUP 8.28); only enabled while booted */
+/*
+ * firmware -> host: META slave-port trigger 2 on AIC 0x86 (GPU-BRINGUP 8.28);
+ * only enabled while booted
+ */
 static irqreturn_t g4p_irq(int irq, void *data)
 {
 	struct g4p *g = data;
@@ -319,8 +393,9 @@ static irqreturn_t g4p_irq(int irq, void *data)
 	if (!READ_ONCE(g->irq_on) || READ_ONCE(g->wedged))
 		return IRQ_NONE;	/* re/GPU-RECOVERY.md: no RGX read outside a running boot */
 	/*
-	 * GPC boot: the firmware powers the core off by itself; an interrupt that arrives with it off (META off, so
-	 * its line has dropped) is not read or cleared. The stamps in memory are checked all the same.
+	 * GPC boot: the firmware powers the core off by itself; an interrupt
+	 * that arrives with it off (META off, so its line has dropped) is not
+	 * read or cleared. The stamps in memory are checked all the same.
 	 */
 	if (g->gpc && !g4p_rgx_running(g)) {
 		if (g->boot)
@@ -333,14 +408,20 @@ static irqreturn_t g4p_irq(int irq, void *data)
 		return IRQ_NONE;
 	writel(0, g->rgx + 0x0ac8);	/* AGXMetaFirmware::clearOutstandingFirmwareInterrupts */
 	atomic_inc(&g->irq_count);
-	if (g->boot)	/* memory only: the firmware blocks once the trace/statistics rings are full */
+	/*
+	 * memory only: the firmware blocks once the trace/statistics rings are
+	 * full
+	 */
+	if (g->boot)
 		g4p_boot_irq_rings(g);
 	g4p_drm_irq(g);	/* 8.68: signal the async job's fence if its stamp is there */
 	wake_up(&g->irq_wq);
 	return IRQ_HANDLED;
 }
 
-/* ------------------------------------------------------------------------------------------------ */
+/*
+ * ------------------------------------------------------------------------------------------------
+ */
 /* debugfs */
 
 static int g4p_power_get(void *data, u64 *val)
@@ -374,21 +455,33 @@ static int g4p_status_show(struct seq_file *s, void *unused)
 
 	mutex_lock(&g->lock);
 	seq_printf(s, "powered %d experimental %d read_id %d\n", g->powered, experimental, read_id);
-	seq_printf(s, "perf state %u (perf_state %u, thermal cap %u)%s\n", g->perf_cur, READ_ONCE(perf_state), g->perf_cap,
-		   g->gpc ? ", GPC boot: the firmware's DVFS and idle power-off own the Fender" : "");
-	seq_printf(s, "recovery %d: %u recoveries (last: %s), wedged %d lost %d, boot failures %u, gpu-pll %s\n",
-		   READ_ONCE(recovery), g->recoveries, g->recoveries ? g->last_hang : "none", g->wedged, g->lost,
+	seq_printf(s, "perf state %u (perf_state %u, thermal cap %u)%s\n",
+		   g->perf_cur, READ_ONCE(perf_state), g->perf_cap,
+		   g->gpc ? ", GPC boot: the firmware's DVFS and idle power-off own the Fender"
+			  : "");
+	seq_printf(s,
+		   "recovery %d: %u recoveries (last: %s), wedged %d lost %d, boot failures %u, gpu-pll %s\n",
+		   READ_ONCE(recovery), g->recoveries,
+		   g->recoveries ? g->last_hang : "none", g->wedged, g->lost,
 		   g->boot_failures, g->gpu_pll ? "gated" : "not described");
 	if (g->misc_acg)
 		seq_printf(s, "pmgr misc-acg 0x%08x\n", readl(g->misc_acg));
 	if (g->powered) {	/* the Fender reads fine while ps_gfx is on (re/GPU-IOS-READS.md) */
-		seq_printf(s, "fender ctrl 0x%08x perf 0x%08x next 0x%08x power int 0x%x\n", readl(g->fender + FNDR_CTRL),
-			   readl(g->fender + FNDR_PERF_CTL), readl(g->fender + FNDR_PERF_NEXT),
-			   readl(g->fender + FNDR_PWR_INT));
+		seq_printf(s,
+			   "fender ctrl 0x%08x perf 0x%08x next 0x%08x power int 0x%x\n",
+			readl(g->fender + FNDR_CTRL),
+			readl(g->fender + FNDR_PERF_CTL),
+			readl(g->fender + FNDR_PERF_NEXT),
+			readl(g->fender + FNDR_PWR_INT));
 	}
-	/* never read RGX here, only the values taken at power-up (AGX accepts 3.8 and 3.10) */
+	/*
+	 * never read RGX here, only the values taken at power-up (AGX accepts
+	 * 3.8 and 3.10)
+	 */
 	if (g->have_id)
-		seq_printf(s, "core revision 0x%08x id 0x%08x (read at power-up)\n", g->core_rev, g->core_id);
+		seq_printf(s,
+			   "core revision 0x%08x id 0x%08x (read at power-up)\n",
+			g->core_rev, g->core_id);
 	else
 		seq_puts(s, "core id: not read yet\n");
 	g4p_boot_show(s, g);
@@ -431,7 +524,10 @@ static int g4p_firmware_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(g4p_firmware);
 
-/* M3: power up (if needed) and boot META with the firmware image only (g4p_boot.c) */
+/*
+ * M3: power up (if needed) and boot META with the firmware image only
+ * (g4p_boot.c)
+ */
 static int g4p_boot_set(void *data, u64 val)
 {
 	struct g4p *g = data;
@@ -446,7 +542,11 @@ static int g4p_boot_set(void *data, u64 val)
 	if (!ret)
 		ret = g4p_power_on_locked(g);
 	if (!ret && !g->have_id)
-		ret = -ENODEV;	/* never boot without the core ID read (MiscACG and the wake checked) */
+		/*
+		 * never boot without the core ID read (MiscACG and the wake
+		 * checked)
+		 */
+		ret = -ENODEV;
 	if (!ret)
 		ret = g4p_boot_start(g);
 	mutex_unlock(&g->lock);
@@ -455,9 +555,11 @@ static int g4p_boot_set(void *data, u64 val)
 DEFINE_DEBUGFS_ATTRIBUTE(g4p_boot_fops, NULL, g4p_boot_set, "%llu\n");
 
 /*
- * RGX access gates (re/GPU-RECOVERY.md). running: a boot's core in a non-zero Fender state with no request pending
- * (kicks and the job paths, as before). diag: that, and the GPU PLL locked when the "gpu-pll" range is described
- * (brkosebay: a read with PLL5 unlocked hung the SoC; Apple kicks without that check, so kicks do not take it).
+ * RGX access gates (re/GPU-RECOVERY.md). running: a boot's core in a non-zero
+ * Fender state with no request pending (kicks and the job paths, as before).
+ * diag: that, and the GPU PLL locked when the "gpu-pll" range is described
+ * (brkosebay: a read with PLL5 unlocked hung the SoC; Apple kicks without that
+ * check, so kicks do not take it).
  */
 bool g4p_rgx_running(struct g4p *g)
 {
@@ -472,17 +574,22 @@ bool g4p_rgx_running(struct g4p *g)
 bool g4p_rgx_diag_ok(struct g4p *g)
 {
 	/*
-	 * GPC boot: the firmware powers the core off microseconds after its last job, so a state read just before
-	 * a register read does not make it safe (a post-job dump hung the SoC). Diagnostic reads are off.
+	 * GPC boot: the firmware powers the core off microseconds after its
+	 * last job, so a state read just before a register read does not make
+	 * it safe (a post-job dump hung the SoC). Diagnostic reads are off.
 	 */
 	if (g->gpc)
 		return false;
 	if (!g4p_rgx_running(g))
 		return false;
-	return !g->gpu_pll || (readl(g->gpu_pll) & PMGR_GPU_PLL_LOCKED);	/* 32-bit PMGR load only */
+	/* 32-bit PMGR load only */
+	return !g->gpu_pll || (readl(g->gpu_pll) & PMGR_GPU_PLL_LOCKED);
 }
 
-/* 8.67: the DRM path's idle power-off (only a boot the DRM path started; debugfs boots stay up) */
+/*
+ * 8.67: the DRM path's idle power-off (only a boot the DRM path started;
+ * debugfs boots stay up)
+ */
 void g4p_idle_off_locked(struct g4p *g)
 {
 	if (g->boot && g->drm_booted && READ_ONCE(g->fq_head) == READ_ONCE(g->fq_tail))
@@ -490,10 +597,12 @@ void g4p_idle_off_locked(struct g4p *g)
 }
 
 /*
- * 8.65, re/GPU-RECOVERY.md: after a job that did not complete (fault, hang). Callers fail the job and anything
- * still in flight after this returns (not before: their buffers are in use until the core has stopped).
- * Order: one gated register snapshot, firmware IRQ off, Fender state 0 (checked; else the GPU is wedged and kept),
- * ps_gfx off, the boot's memory freed; the next submit boots the firmware again, after off_ms.
+ * 8.65, re/GPU-RECOVERY.md: after a job that did not complete (fault, hang).
+ * Callers fail the job and anything still in flight after this returns (not
+ * before: their buffers are in use until the core has stopped). Order: one
+ * gated register snapshot, firmware IRQ off, Fender state 0 (checked; else the
+ * GPU is wedged and kept), ps_gfx off, the boot's memory freed; the next submit
+ * boots the firmware again, after off_ms.
  */
 void g4p_recover_locked(struct g4p *g, const char *why)
 {
@@ -504,7 +613,9 @@ void g4p_recover_locked(struct g4p *g, const char *why)
 	g->recoveries++;
 	strscpy(g->last_hang, why, sizeof(g->last_hang));
 	if (!READ_ONCE(recovery)) {
-		dev_warn(g->dev, "job did not complete (%s): powering the GPU off for recovery\n", why);
+		dev_warn(g->dev,
+			 "job did not complete (%s): powering the GPU off for recovery\n",
+			why);
 		g4p_power_off_locked(g);
 		return;
 	}
@@ -515,13 +626,15 @@ void g4p_recover_locked(struct g4p *g, const char *why)
 	if (g->wedged)
 		dev_err(g->dev, "GPU recovery %u failed: the GPU is wedged\n", g->recoveries);
 	else
-		dev_info(g->dev, "GPU recovery %u done: GPU off, the next job boots the firmware again\n",
-			 g->recoveries);
+		dev_info(g->dev,
+			 "GPU recovery %u done: GPU off, the next job boots the firmware again\n",
+			g->recoveries);
 }
 
 /*
- * 8.64: for the DRM path. Power up and boot the firmware with the DRM pool mapped, unless a boot that maps it
- * is already running. A boot started through debugfs without the pool is refused (power it off first).
+ * 8.64: for the DRM path. Power up and boot the firmware with the DRM pool
+ * mapped, unless a boot that maps it is already running. A boot started through
+ * debugfs without the pool is refused (power it off first).
  */
 int g4p_ensure_booted_locked(struct g4p *g)
 {
@@ -542,13 +655,19 @@ int g4p_ensure_booted_locked(struct g4p *g)
 		ret = g4p_boot_start(g);
 	g->drm_booted = !ret;
 	if (!ret && READ_ONCE(recovery) && !g4p_boot_fw_alive(g)) {
-		/* no alive event (Apple panics here): stop it now instead of at the idle power-off */
+		/*
+		 * no alive event (Apple panics here): stop it now instead of at
+		 * the idle power-off
+		 */
 		g->boot_failures++;
-		dev_err(g->dev, "firmware boot without an alive event (%u in a row)\n", g->boot_failures);
+		dev_err(g->dev,
+			"firmware boot without an alive event (%u in a row)\n",
+			g->boot_failures);
 		g4p_power_off_locked(g);
 		if (!g->wedged && g->boot_failures >= READ_ONCE(max_boot_failures)) {
 			g->lost = true;
-			dev_err(g->dev, "GPU given up after %u failed boots (debugfs recover to retry)\n",
+			dev_err(g->dev,
+				"GPU given up after %u failed boots (debugfs recover to retry)\n",
 				g->boot_failures);
 		}
 		return -EIO;
@@ -559,8 +678,9 @@ int g4p_ensure_booted_locked(struct g4p *g)
 }
 
 /*
- * re/GPU-RECOVERY.md: echo 1 > recover. Wedged: try the Fender stop again; if the core stops now, power off and
- * free as usual. Lost: allow boots again. Otherwise: run a recovery now (a test of the path; jobs in flight are
+ * re/GPU-RECOVERY.md: echo 1 > recover. Wedged: try the Fender stop again; if
+ * the core stops now, power off and free as usual. Lost: allow boots again.
+ * Otherwise: run a recovery now (a test of the path; jobs in flight are
  * cancelled).
  */
 static int g4p_recover_set(void *data, u64 val)
@@ -589,7 +709,10 @@ static int g4p_recover_set(void *data, u64 val)
 }
 DEFINE_DEBUGFS_ATTRIBUTE(g4p_recover_fops, NULL, g4p_recover_set, "%llu\n");
 
-/* M5: echo 9 > devctl queues a device-control no-op (types 9..11 only) and waits for the firmware */
+/*
+ * M5: echo 9 > devctl queues a device-control no-op (types 9..11 only) and
+ * waits for the firmware
+ */
 static int g4p_devctl_set(void *data, u64 val)
 {
 	struct g4p *g = data;
@@ -604,7 +727,11 @@ static int g4p_devctl_set(void *data, u64 val)
 }
 DEFINE_DEBUGFS_ATTRIBUTE(g4p_devctl_fops, NULL, g4p_devctl_set, "%llu\n");
 
-/* M5 checkpoints (re/GPU-FIRST-JOB.md 7): echo 1..5 > cl: C1 (empty channel), C2, C3 (empty job), C4 (+ resume stream, PDS), C5 (PDS-only kernel), C6/C7 (USC), C8 (job image) */
+/*
+ * M5 checkpoints (re/GPU-FIRST-JOB.md 7): echo 1..5 > cl: C1 (empty channel),
+ * C2, C3 (empty job), C4 (+ resume stream, PDS), C5 (PDS-only kernel), C6/C7
+ * (USC), C8 (job image)
+ */
 static int g4p_cl_set(void *data, u64 val)
 {
 	struct g4p *g = data;
@@ -621,7 +748,10 @@ static int g4p_cl_set(void *data, u64 val)
 }
 DEFINE_DEBUGFS_ATTRIBUTE(g4p_cl_fops, NULL, g4p_cl_set, "%llu\n");
 
-/* C8 readback (g4p_boot.c): command, misc, streams and the code-heap window, as host memory */
+/*
+ * C8 readback (g4p_boot.c): command, misc, streams and the code-heap window, as
+ * host memory
+ */
 static ssize_t g4p_c8mem_read(struct file *f, char __user *ubuf, size_t len, loff_t *pos)
 {
 	struct g4p *g = f->private_data;
@@ -638,7 +768,10 @@ static ssize_t g4p_c8mem_read(struct file *f, char __user *ubuf, size_t len, lof
 	return ret;
 }
 
-/* 8.88: C9 graphics harness: any write runs /lib/firmware/agx-g4p-gfx.bin; gfxout reads its READ records */
+/*
+ * 8.88: C9 graphics harness: any write runs /lib/firmware/agx-g4p-gfx.bin;
+ * gfxout reads its READ records
+ */
 static ssize_t g4p_gfx_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
 {
 	struct g4p *g = f->private_data;
@@ -682,7 +815,9 @@ static const struct file_operations g4p_c8mem_fops = {
 	.llseek = default_llseek,
 };
 
-/* ------------------------------------------------------------------------------------------------ */
+/*
+ * ------------------------------------------------------------------------------------------------
+ */
 /* probe: map and parse only, no register access */
 
 static void __iomem *g4p_map(struct platform_device *pdev, const char *name)
@@ -691,9 +826,10 @@ static void __iomem *g4p_map(struct platform_device *pdev, const char *name)
 }
 
 /*
- * Project safety rules (re/GPU-RECOVERY.md): never read 0x20e01c300 or the fuse registers, never set "prep"
- * (0x20e023000 [11:8], ps_debug). None of them may be inside a range this driver maps. PMGR registers are only
- * read with 32-bit loads (readl) here.
+ * Project safety rules (re/GPU-RECOVERY.md): never read 0x20e01c300 or the fuse
+ * registers, never set "prep" (0x20e023000 [11:8], ps_debug). None of them may
+ * be inside a range this driver maps. PMGR registers are only read with 32-bit
+ * loads (readl) here.
  */
 static const struct { phys_addr_t start, size; const char *what; } g4p_forbidden[] = {
 	{ 0x20e01c300, 0x4, "PMGR 0x20e01c300" },
@@ -711,13 +847,17 @@ static int g4p_check_ranges(struct platform_device *pdev)
 		for (unsigned int k = 0; k < ARRAY_SIZE(g4p_forbidden); k++)
 			if (r->start < g4p_forbidden[k].start + g4p_forbidden[k].size &&
 			    g4p_forbidden[k].start <= r->end)
-				return dev_err_probe(&pdev->dev, -EINVAL, "range %pR covers %s: refused\n", r,
-						     g4p_forbidden[k].what);
+				return dev_err_probe(&pdev->dev, -EINVAL,
+						     "range %pR covers %s: refused\n", r,
+					g4p_forbidden[k].what);
 	}
 	return 0;
 }
 
-/* thermal cooling device: state k caps the GPU at Fender state G4P_PERF_MAX - k (k = 0: no cap) */
+/*
+ * thermal cooling device: state k caps the GPU at Fender state G4P_PERF_MAX - k
+ * (k = 0: no cap)
+ */
 static int g4p_cool_get_max(struct thermal_cooling_device *cdev, unsigned long *state)
 {
 	*state = G4P_PERF_MAX - 1;
@@ -744,8 +884,9 @@ static int g4p_cool_set_cur(struct thermal_cooling_device *cdev, unsigned long s
 	WRITE_ONCE(g->perf_cap, G4P_PERF_MAX - state);
 	want = g4p_perf_target(g);
 	/*
-	 * GPC boot: the firmware's DVFS owns the perf state; the cap goes to it as CLTMPerfMax. Otherwise a running
-	 * core changes state at once (the same request as the wake's); an off one at its next wake.
+	 * GPC boot: the firmware's DVFS owns the perf state; the cap goes to it
+	 * as CLTMPerfMax. Otherwise a running core changes state at once (the
+	 * same request as the wake's); an off one at its next wake.
 	 */
 	if (g->gpc && g->boot) {
 		g4p_boot_perf_limit(g, want);
@@ -788,14 +929,20 @@ static int g4p_probe(struct platform_device *pdev)
 	g->bridge11 = g4p_map(pdev, "bridge11");
 	if (IS_ERR(g->rgx) || IS_ERR(g->fender) || IS_ERR(g->bridge10) || IS_ERR(g->bridge11))
 		return dev_err_probe(dev, -ENODEV, "missing register range\n");
-	/* inside the PMGR block, which the PMGR drivers own: map without claiming it */
+	/*
+	 * inside the PMGR block, which the PMGR drivers own: map without
+	 * claiming it
+	 */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "misc-acg");
 	if (res) {
 		g->misc_acg = devm_ioremap(dev, res->start, resource_size(res));
 		if (!g->misc_acg)
 			return -ENOMEM;
 	}
-	/* optional (re/GPU-RECOVERY.md): PMGR PLL5 control, 0x20e005004, one word; gates diagnostic RGX reads */
+	/*
+	 * optional (re/GPU-RECOVERY.md): PMGR PLL5 control, 0x20e005004, one
+	 * word; gates diagnostic RGX reads
+	 */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gpu-pll");
 	if (res) {
 		if (resource_size(res) != 4)
@@ -805,17 +952,23 @@ static int g4p_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
-	ret = of_property_read_u32_array(dev->of_node, "apple,bridge10-settings", g->bridge10_cfg, 2);
+	ret = of_property_read_u32_array(dev->of_node, "apple,bridge10-settings",
+					 g->bridge10_cfg, 2);
 	if (!ret)
-		ret = of_property_read_u32_array(dev->of_node, "apple,bridge11-settings", g->bridge11_cfg,
+		ret = of_property_read_u32_array(dev->of_node,
+						 "apple,bridge11-settings",
+						 g->bridge11_cfg,
 						 G4P_BRIDGE11_WORDS);
 	if (ret)
 		return dev_err_probe(dev, ret, "missing bridge settings\n");
-	if (g->bridge10_cfg[0] & 3 || g->bridge10_cfg[0] >= resource_size(
-		platform_get_resource_byname(pdev, IORESOURCE_MEM, "bridge10")))
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "bridge10");
+	if (g->bridge10_cfg[0] & 3 || g->bridge10_cfg[0] >= resource_size(res))
 		return dev_err_probe(dev, -EINVAL, "bad bridge10 offset\n");
 
-	/* no IOMMU in front of the GPU (re/GPU-META-BOOT.md 5): its MMU walks 40-bit physical addresses */
+	/*
+	 * no IOMMU in front of the GPU (re/GPU-META-BOOT.md 5): its MMU walks
+	 * 40-bit physical addresses
+	 */
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
 	if (ret)
 		return ret;
@@ -832,7 +985,10 @@ static int g4p_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, g->irq, "irq\n");
 	}
 
-	/* GPC boot's interrupt: DT interrupt 1 and reg "aic-sw" (the SW_CLR word), or the sw_irq bring-up fallback */
+	/*
+	 * GPC boot's interrupt: DT interrupt 1 and reg "aic-sw" (the SW_CLR
+	 * word), or the sw_irq bring-up fallback
+	 */
 	g->sw_irq = platform_get_irq_optional(pdev, 1);
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "aic-sw");
 	if (g->sw_irq == -ENXIO && sw_irq) {
@@ -844,10 +1000,12 @@ static int g4p_probe(struct platform_device *pdev)
 			g->aic_sw_clr = devm_ioremap(dev, ar.start + 0x4080 + 4 * (sw_irq / 32), 4);
 		of_node_put(aic);
 	}
-	if (res && resource_size(res) == 4)	/* inside the AIC's range, which the irqchip owns: map, do not claim */
+	/* inside the AIC's range, which the irqchip owns: map, do not claim */
+	if (res && resource_size(res) == 4)
 		g->aic_sw_clr = devm_ioremap(dev, res->start, 4);
 	if (g->sw_irq >= 0 && g->aic_sw_clr) {
-		ret = devm_request_irq(dev, g->sw_irq, g4p_sw_irq_handler, IRQF_NO_AUTOEN, "apple-g4p-fw", g);
+		ret = devm_request_irq(dev, g->sw_irq, g4p_sw_irq_handler,
+				       IRQF_NO_AUTOEN, "apple-g4p-fw", g);
 		if (ret)
 			return dev_err_probe(dev, ret, "software irq\n");
 	} else {
@@ -873,7 +1031,8 @@ static int g4p_probe(struct platform_device *pdev)
 	if (of_property_present(dev->of_node, "#cooling-cells")) {
 		struct thermal_cooling_device *cdev;
 
-		cdev = devm_thermal_of_cooling_device_register(dev, 0, "apple-g4p", g, &g4p_cool_ops);
+		cdev = devm_thermal_of_cooling_device_register(dev, 0, "apple-g4p",
+							       g, &g4p_cool_ops);
 		if (IS_ERR(cdev))
 			dev_warn(dev, "GPU is not a cooling device: %pe\n", cdev);
 	}

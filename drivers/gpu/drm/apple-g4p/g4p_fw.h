@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Apple A8 GPU (G4P): META firmware container (Imagination META LDR, as Apple ships it).
+ * Apple A8 GPU (G4P): META firmware container (Imagination META LDR, as Apple
+ * ships it).
  */
 #ifndef G4P_FW_H
 #define G4P_FW_H
@@ -12,8 +13,9 @@ struct firmware;
 struct seq_file;
 
 /*
- * AGX buckets every LDR address by bits [30:29] into four regions and lays them out in one allocation as
- * r2 | r0 | r1 | r3 (re/GPU-BRINGUP.md 3.3). Bit 31 is META's global alias and is ignored for placement.
+ * AGX buckets every LDR address by bits [30:29] into four regions and lays them
+ * out in one allocation as r2 | r0 | r1 | r3 (re/GPU-BRINGUP.md 3.3). Bit 31 is
+ * META's global alias and is ignored for placement.
  */
 #define G4P_FW_NR_REGIONS	4
 

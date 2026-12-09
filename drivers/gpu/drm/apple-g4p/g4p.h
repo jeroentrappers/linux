@@ -1,7 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/*
- * Apple A8 GPU (G4P): shared driver state.
- */
+/* Apple A8 GPU (G4P): shared driver state. */
 #ifndef G4P_H
 #define G4P_H
 
@@ -23,15 +21,25 @@ struct dma_fence;
 struct device;
 struct seq_file;
 
-/* Fender, Apple's GPU power controller (AGX_CR_FNDR_*; re/GPU-BRINGUP.md 1, 8.11) */
-#define FNDR_CTRL		0x0000	/* 0x40000000 at wake; bit 29 is firmware state (8.11), never written */
-#define FNDR_CTRL_SNOOP		BIT(29)	/* set by the firmware: a host MTS kick wakes the core (8.11, isSnoopEnabled) */
-#define FNDR_PWR_INT		0x0014	/* TimerPowerInterruptStatus, W1C 7: Apple clears it before every kick */
+/*
+ * Fender, Apple's GPU power controller (AGX_CR_FNDR_*; re/GPU-BRINGUP.md 1,
+ * 8.11)
+ */
+/* 0x40000000 at wake; bit 29 is firmware state (8.11), never written */
+#define FNDR_CTRL		0x0000
+/* set by the firmware: a host MTS kick wakes the core (8.11, isSnoopEnabled) */
+#define FNDR_CTRL_SNOOP		BIT(29)
+/* TimerPowerInterruptStatus, W1C 7: Apple clears it before every kick */
+#define FNDR_PWR_INT		0x0014
 #define FNDR_PERF_CTL		0x1000	/* [3:0] perf state, bit 4 = request pending */
 #define FNDR_PERF_CTL_BUSY	BIT(4)
 #define FNDR_PERF_NEXT		0x1004	/* read only (iOS dumps it) */
-#define FNDR_SLEEP_TIMER	0x10000	/* also the ConfigRAM script the Fender replays on every core power-up (1.5) */
-/* never touched: +0x20000 (PERF_STATE_OVERRIDE; a write to it hung, GPU-BRINGUP 8.14), whatever brkosebay's stop does */
+/* also the ConfigRAM script the Fender replays on every core power-up (1.5) */
+#define FNDR_SLEEP_TIMER	0x10000
+/*
+ * never touched: +0x20000 (PERF_STATE_OVERRIDE; a write to it hung, GPU-BRINGUP
+ * 8.14), whatever brkosebay's stop does
+ */
 #define FNDR_TIMEOUT_US		100000
 
 /* Rogue core (upstream ROGUE_CR_*) */
@@ -40,12 +48,21 @@ struct seq_file;
 
 #define G4P_BRIDGE11_WORDS	32
 
-/* the firmware's software interrupt bit in its AIC SW_SET / SW_CLR word (g4p_fwinit.c config +0x498) */
+/*
+ * the firmware's software interrupt bit in its AIC SW_SET / SW_CLR word
+ * (g4p_fwinit.c config +0x498)
+ */
 #define G4P_AIC_SW_BIT		BIT(10)
 
-/* PMGR MiscACG (XNU _regGroups[kRegGroupMiscACG]); bit 0 = auto clock gating enable */
+/*
+ * PMGR MiscACG (XNU _regGroups[kRegGroupMiscACG]); bit 0 = auto clock gating
+ * enable
+ */
 #define PMGR_MISC_ACG_EN	BIT(0)
-/* PMGR PLL5 (0x20e005004, optional "gpu-pll" range): bit 30 = locked (brkosebay's T7000_PMGR_PLL5, re/GPU-RECOVERY.md) */
+/*
+ * PMGR PLL5 (0x20e005004, optional "gpu-pll" range): bit 30 = locked
+ * (brkosebay's T7000_PMGR_PLL5, re/GPU-RECOVERY.md)
+ */
 #define PMGR_GPU_PLL_LOCKED	BIT(30)
 
 struct g4p_bo {
@@ -64,16 +81,20 @@ struct g4p {
 	void __iomem *bridge10;
 	void __iomem *bridge11;
 	void __iomem *misc_acg;			/* NULL: not described, RGX access refused */
-	void __iomem *gpu_pll;			/* NULL: not described, diagnostic RGX reads not PLL-gated */
+	/* NULL: not described, diagnostic RGX reads not PLL-gated */
+	void __iomem *gpu_pll;
 	u32 bridge10_cfg[2];			/* offset, value */
 	u32 bridge11_cfg[G4P_BRIDGE11_WORDS];	/* words from offset 0 */
 	struct mutex lock;
 	bool powered;
-	u32 perf_cur;				/* Fender state requested at the last wake / change */
-	u32 perf_cap;				/* thermal cap on it (cooling device; 0 = none yet) */
+	/* Fender state requested at the last wake / change */
+	u32 perf_cur;
+	/* thermal cap on it (cooling device; 0 = none yet) */
+	u32 perf_cap;
 	/*
-	 * This boot is a GPC boot (fw_idle): the Fender replays the boot writes on every core power-up and the
-	 * firmware powers the core off when idle by itself; the core may be off whenever no job is in flight.
+	 * This boot is a GPC boot (fw_idle): the Fender replays the boot writes
+	 * on every core power-up and the firmware powers the core off when idle
+	 * by itself; the core may be off whenever no job is in flight.
 	 */
 	bool gpc;
 	bool have_id;
@@ -86,34 +107,46 @@ struct g4p {
 	wait_queue_head_t irq_wq;
 	bool irq_on;
 	/*
-	 * GPC boot: the firmware's interrupt is the AIC software interrupt it sets itself (config +0x494/+0x498,
-	 * SW_SET word 4 bit 10 = AIC IRQ 0x8a, as iOS); the host clears it in AIC SW_CLR. No RGX access.
+	 * GPC boot: the firmware's interrupt is the AIC software interrupt it
+	 * sets itself (config +0x494/+0x498, SW_SET word 4 bit 10 = AIC IRQ
+	 * 0x8a, as iOS); the host clears it in AIC SW_CLR. No RGX access.
 	 */
 	int sw_irq;				/* < 0 if not described */
 	void __iomem *aic_sw_clr;		/* the SW_CLR word of that interrupt */
 	bool sw_irq_on;
-	struct g4p_boot *boot;			/* GPU memory of a META boot; freed after power-off */
+	/* GPU memory of a META boot; freed after power-off */
+	struct g4p_boot *boot;
 	struct g4p_gfx *gfx;			/* 8.88: C9 graphics harness state of this boot */
 	struct g4p_render *render;		/* 9.09: render submission state of this boot */
 	/*
-	 * DRM pool (8.64): one contiguous buffer, mapped at G4P_PDS_VA (0x300000000) before each firmware boot
-	 * that the DRM path starts; page 0 holds the driver's PDS programs, BOs are page ranges after it.
+	 * DRM pool (8.64): one contiguous buffer, mapped at G4P_PDS_VA
+	 * (0x300000000) before each firmware boot that the DRM path starts;
+	 * page 0 holds the driver's PDS programs, BOs are page ranges after it.
 	 */
 	struct g4p_bo pool;
 	unsigned long *pool_map;		/* bitmap of used pages */
 	unsigned int pool_pages;
 	struct list_head sep_bos;		/* separate BOs (8.65), mapped into every boot */
-	struct list_head maps;			/* 9.22: VM_BIND range mappings, mapped into every boot */
+	/* 9.22: VM_BIND range mappings, mapped into every boot */
+	struct list_head maps;
 	struct list_head zombies;		/* their memory, freed while the GPU was on */
 	u64 sep_next;				/* next free GPU VA for them (context 0) */
-	unsigned long ctx_used;			/* R5: address spaces owned by DRM files (bit n = address space n) */
-	u8 *pool_owner;				/* 8.79: per pool page, the context of the file that owns it */
-	unsigned int job_ctx;			/* set during a DRM submit: the job's address space (8.84) */
+	/* R5: address spaces owned by DRM files (bit n = address space n) */
+	unsigned long ctx_used;
+	/* 8.79: per pool page, the context of the file that owns it */
+	u8 *pool_owner;
+	/* set during a DRM submit: the job's address space (8.84) */
+	unsigned int job_ctx;
 	struct delayed_work idle_work;		/* 8.67: power off after idle_ms without a submit */
-	/* 8.68: the one asynchronous job in flight */
-	bool job_async;				/* set during a submit: g4p_boot_cl_job returns after the kick */
+	/*
+	 * 8.68: set during an asynchronous submit: g4p_boot_cl_job returns
+	 * after the kick
+	 */
+	bool job_async;
+	/* protects fq, fq_job, fq_ctx, fq_head / fq_tail (IRQ and timeout) */
 	spinlock_t fence_lock;
-	struct dma_fence *fq[8];		/* 8.69: jobs in flight, oldest at fq_tail; IRQ / timeout signal */
+	/* 8.69: jobs in flight, oldest at fq_tail; IRQ / timeout signal */
+	struct dma_fence *fq[8];
 	u32 fq_job[8];				/* their job numbers in the boot */
 	u8 fq_ctx[8];				/* their address spaces (8.83: whose job faulted) */
 	unsigned long fq_deadline;		/* 8.83: jiffies when the oldest job times out */
@@ -121,16 +154,20 @@ struct g4p {
 	u64 fence_ctx, fence_seq;
 	struct delayed_work timeout_work;
 	bool drm_booted;			/* the running boot was started by the DRM path */
-	const void *job_img;			/* set during a DRM submit: C8 job image from memory */
+	/* set during a DRM submit: C8 job image from memory */
+	const void *job_img;
 	size_t job_img_size;
 	/*
-	 * Hang / fault recovery (re/GPU-RECOVERY.md). wedged: the Fender did not take the core to state 0, so the
-	 * META may still run in its memory: nothing of it is freed, no register is touched, the power reference is
-	 * kept, until debugfs "recover" stops it or the phone reboots. lost: boots keep failing (no alive event).
+	 * Hang / fault recovery (re/GPU-RECOVERY.md). wedged: the Fender did
+	 * not take the core to state 0, so the META may still run in its
+	 * memory: nothing of it is freed, no register is touched, the power
+	 * reference is kept, until debugfs "recover" stops it or the phone
+	 * reboots. lost: boots keep failing (no alive event).
 	 */
 	bool wedged, lost;
 	unsigned int recoveries, boot_failures;
-	unsigned long off_at;			/* jiffies of the last power-off (the core stays off >= off_ms) */
+	/* jiffies of the last power-off (the core stays off >= off_ms) */
+	unsigned long off_at;
 	char last_hang[64];
 };
 
@@ -151,7 +188,8 @@ enum g4p_heap {
 
 #define G4P_CTX_FW_PAGES	16	/* 8.81: two per job slot */
 #define G4P_NR_CTX	8	/* firmware memory contexts (CAT_BASE0..7); 0 = kernel */
-#define G4P_NR_VM	32	/* 8.84: GPU address spaces (one per open file, 0 = kernel), in slots 1..7 */
+/* 8.84: GPU address spaces (one per open file, 0 = kernel), in slots 1..7 */
+#define G4P_NR_VM	32
 
 struct g4p_mmu {
 	u32 *pc;
@@ -162,25 +200,29 @@ struct g4p_mmu {
 	dma_addr_t pt_dma[512];
 	u64 heap_next[G4P_NR_HEAPS];
 	/*
-	 * One extra 1 GiB PC entry outside the firmware heaps (the code heap / user pool at 0x300000000,
-	 * GPU-BRINGUP 8.35, 8.64): its PD and page tables on demand, one per 2 MiB.
+	 * One extra 1 GiB PC entry outside the firmware heaps (the code heap /
+	 * user pool at 0x300000000, GPU-BRINGUP 8.35, 8.64): its PD and page
+	 * tables on demand, one per 2 MiB.
 	 */
 	u64 *xpd, *xpt[512];
 	dma_addr_t xpd_dma, xpt_dma[512];
 	u64 xva;		/* 1 GiB aligned base of the entry, 0 = none */
 	/*
-	 * R5 (8.77, 8.79): per-client memory contexts 1..7, allocated on use. Each has its own PC (a copy of the
-	 * kernel's, context 0) with its own PD and page tables for the extra GiB: pool page 0 (read-only) and the
-	 * client's own pool pages and separate buffers only. The firmware loads CAT_BASE[n] from its context
-	 * table; the CDM kick names the context (stream record 2, payload word 4).
+	 * R5 (8.77, 8.79): per-client memory contexts 1..7, allocated on use.
+	 * Each has its own PC (a copy of the kernel's, context 0) with its own
+	 * PD and page tables for the extra GiB: pool page 0 (read-only) and the
+	 * client's own pool pages and separate buffers only. The firmware loads
+	 * CAT_BASE[n] from its context table; the CDM kick names the context
+	 * (stream record 2, payload word 4).
 	 */
 	struct g4p_mmu_ctx {
 		u32 *pc;
 		u64 *pd, *pt[512];
 		dma_addr_t pc_dma, pd_dma, pt_dma[512];
 		/*
-		 * 8.81: the firmware heaps' GiB in this context: its own PD, nothing mapped but the context's
-		 * private pages (the CDM's stream and terminate pages per job slot, at the slots' VAs)
+		 * 8.81: the firmware heaps' GiB in this context: its own PD,
+		 * nothing mapped but the context's private pages (the CDM's
+		 * stream and terminate pages per job slot, at the slots' VAs)
 		 */
 		u64 *fpd, *fpt[512];
 		dma_addr_t fpd_dma, fpt_dma[512];
@@ -190,20 +232,24 @@ struct g4p_mmu {
 };
 
 int g4p_mmu_init(struct device *dev, struct g4p_mmu *mmu);
-int g4p_mmu_ctx_map_fw_page(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx, u64 va, unsigned int page,
+int g4p_mmu_ctx_map_fw_page(struct device *dev, struct g4p_mmu *mmu,
+			    unsigned int ctx, u64 va, unsigned int page,
 			    u64 flags);
 u64 g4p_mmu_heap_flags(enum g4p_heap heap);
 void g4p_mmu_fini(struct device *dev, struct g4p_mmu *mmu);
-int g4p_mmu_map(struct device *dev, struct g4p_mmu *mmu, u64 va, phys_addr_t pa, size_t size, u64 flags);
+int g4p_mmu_map(struct device *dev, struct g4p_mmu *mmu, u64 va, phys_addr_t pa,
+		size_t size, u64 flags);
 int g4p_mmu_map_page(struct device *dev, struct g4p_mmu *mmu, u64 va, phys_addr_t pa, u64 flags);
 void g4p_mmu_unmap_page(struct g4p_mmu *mmu, u64 va);
 int g4p_mmu_ctx_init(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx);
 void g4p_mmu_ctx_fini(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx);
-int g4p_mmu_ctx_map_page(struct device *dev, struct g4p_mmu *mmu, unsigned int ctx, u64 va, phys_addr_t pa,
-			 u64 flags);
+int g4p_mmu_ctx_map_page(struct device *dev, struct g4p_mmu *mmu,
+			 unsigned int ctx, u64 va, phys_addr_t pa, u64 flags);
 void g4p_mmu_ctx_unmap_page(struct g4p_mmu *mmu, unsigned int ctx, u64 va);
-int g4p_mmu_map_pio(struct device *dev, struct g4p_mmu *mmu, phys_addr_t pa, size_t size, u64 *gpuva);
-int g4p_bo_alloc(struct device *dev, struct g4p_mmu *mmu, enum g4p_heap heap, size_t size, struct g4p_bo *bo);
+int g4p_mmu_map_pio(struct device *dev, struct g4p_mmu *mmu, phys_addr_t pa,
+		    size_t size, u64 *gpuva);
+int g4p_bo_alloc(struct device *dev, struct g4p_mmu *mmu, enum g4p_heap heap,
+		 size_t size, struct g4p_bo *bo);
 void g4p_bo_free(struct device *dev, struct g4p_bo *bo);
 u32 g4p_fw_addr(u64 gpuva, bool cached);
 u64 g4p_fw_heap_base(void);
@@ -215,8 +261,8 @@ struct g4p_fwinit {
 	u64 pio_va[3];		/* heap 8: Fender, AIC timer, AIC SW-int */
 };
 
-int g4p_fwinit_build(struct g4p *g, struct g4p_mmu *mmu, struct g4p_fwinit *fi, const struct g4p_bo *image,
-		     u32 *roots);
+int g4p_fwinit_build(struct g4p *g, struct g4p_mmu *mmu, struct g4p_fwinit *fi,
+		     const struct g4p_bo *image, u32 *roots);
 void g4p_fwinit_free(struct device *dev, struct g4p_fwinit *fi);
 void g4p_fwinit_perf_limit(struct g4p_fwinit *fi, u32 state);
 bool g4p_fwinit_event(struct g4p_fwinit *fi, u32 *type, u32 *payload);
@@ -246,17 +292,20 @@ u32 g4p_boot_list_a_fw(struct g4p *g, u32 off);
 unsigned int g4p_boot_vm_slot(struct g4p *g, unsigned int ctx);
 void g4p_render_free(struct g4p *g);
 unsigned int g4p_render_ctx(struct g4p *g);
-int g4p_render_submit(struct g4p *g, unsigned int ctx, const void *ta, const void *td, u32 timeout_ms, u32 *status,
+int g4p_render_submit(struct g4p *g, unsigned int ctx, const void *ta,
+		      const void *td, u32 timeout_ms, u32 *status,
 		      u32 *elapsed_us);
 bool g4p_boot_alive(struct g4p *g);
 int g4p_boot_rgx_read(struct g4p *g, u32 off, u64 *val);
-int g4p_boot_meta_core_read(struct g4p *g, unsigned int thr, unsigned int unit, unsigned int reg, u32 *val);
+int g4p_boot_meta_core_read(struct g4p *g, unsigned int thr, unsigned int unit,
+			    unsigned int reg, u32 *val);
 void g4p_boot_ack_rings(struct g4p *g);
 u64 g4p_boot_heap_pte(void);
 int g4p_boot_fw_map_page(struct g4p *g, u64 va, dma_addr_t dma);
 void g4p_boot_fw_pages_changed(struct g4p *g);
 int g4p_boot_load_ctx(struct g4p *g, unsigned int slot, u64 pc_dma);
-int g4p_boot_ring_kick(struct g4p *g, unsigned int ring, const u32 *entry, u32 kick, unsigned int slot);
+int g4p_boot_ring_kick(struct g4p *g, unsigned int ring, const u32 *entry,
+		       u32 kick, unsigned int slot);
 u64 g4p_fw_to_gpuva(u32 fwaddr);
 int g4p_mmu_heap_of(u64 va);
 u32 *g4p_boot_drv_ptr(struct g4p *g, u64 va);
@@ -276,7 +325,8 @@ void g4p_boot_pool_unmap(struct g4p *g, unsigned int ctx, unsigned int first, un
 void g4p_boot_ctx_detach(struct g4p *g, unsigned int ctx);
 int g4p_boot_ctx_bind(struct g4p *g, unsigned int ctx);
 bool g4p_boot_ctx_resident(struct g4p *g, unsigned int ctx);
-int g4p_drm_map_separate(struct g4p *g);	/* g4p_drm.c: map all separate BOs into a new boot */
+/* g4p_drm.c: map all separate BOs into a new boot */
+int g4p_drm_map_separate(struct g4p *g);
 void g4p_boot_job_result(struct g4p *g, u32 *stamp, u32 *us, u64 *fault);
 bool g4p_boot_job_done(struct g4p *g, u32 n);
 u32 g4p_boot_next_job(struct g4p *g);
@@ -309,6 +359,5 @@ void g4p_drm_pool_free(struct g4p *g);
 void g4p_drm_reap(struct g4p *g);
 void g4p_drm_irq(struct g4p *g);
 void g4p_drm_cancel_inflight(struct g4p *g, int err);
-
 
 #endif

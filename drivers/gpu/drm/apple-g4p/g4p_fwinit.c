@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple A8 GPU (G4P): firmware shared structures (milestone M4, "firmware alive").
+ * Apple A8 GPU (G4P): firmware shared structures (milestone M4, "firmware
+ * alive").
  *
- * The layout and every value follow the iOS 12.5.8 host recipe in linux-on-iphone6 re/GPU-FW-INIT.md
- * (section numbers below refer to it): list A (10 objects, heap 7, cached firmware addresses), list B
- * (20 objects, heap 6, uncached), three register windows in heap 8, and the root pointer pair at
- * image + 0xff8. Deliberate differences from iOS: config +0x250 (GPC mode) = 0 for the direct boot; the
- * heap 4 buffers (config +0x30/+0x188/+0x4a8, list A #6) and the colour matrices (config +0x38) are 0.
- * The n61 perf/power values are the ADT-derived numbers of the recipe (TODO: read them from the DT).
+ * The layout and every value follow the iOS 12.5.8 host recipe in
+ * linux-on-iphone6 re/GPU-FW-INIT.md (section numbers below refer to it): list
+ * A (10 objects, heap 7, cached firmware addresses), list B (20 objects, heap
+ * 6, uncached), three register windows in heap 8, and the root pointer pair at
+ * image + 0xff8. Deliberate differences from iOS: config +0x250 (GPC mode) = 0
+ * for the direct boot; the heap 4 buffers (config +0x30/+0x188/+0x4a8, list A
+ * #6) and the colour matrices (config +0x38) are 0. The n61 perf/power values
+ * are the ADT-derived numbers of the recipe (TODO: read them from the DT).
  */
 
 #include <linux/io.h>
@@ -22,17 +25,21 @@
 /* list A (§1.2) and list B (§1.3) object offsets */
 static unsigned int timer_us = 1000;
 module_param(timer_us, uint, 0644);
-MODULE_PARM_DESC(timer_us, "firmware timer period (config +0x280, read at boot; iOS 1000 us); slower = later lockup verdicts");
+MODULE_PARM_DESC(timer_us,
+		 "firmware timer period (config +0x280, read at boot; iOS 1000 us); slower = later lockup verdicts");
 
 /*
- * 9.69: off by default. With it on, the firmware stops a vertex or fragment job that runs longer than about 22 ms
- * (TA / 3D never finish; the render times out after 2 s): a vertex-stage loop of 678491 iterations (462 ms) and the
- * Vulkan CTS vertex-stage 128 x 128 image copies (54..69 ms) completed correctly with it off. What the firmware
- * expects from the host after a lockup verdict is open. Hung jobs are still caught by the render wait timeout.
+ * 9.69: off by default. With it on, the firmware stops a vertex or fragment job
+ * that runs longer than about 22 ms (TA / 3D never finish; the render times out
+ * after 2 s): a vertex-stage loop of 678491 iterations (462 ms) and the Vulkan
+ * CTS vertex-stage 128 x 128 image copies (54..69 ms) completed correctly with
+ * it off. What the firmware expects from the host after a lockup verdict is
+ * open. Hung jobs are still caught by the render wait timeout.
  */
 static unsigned int lockup_detect;
 module_param(lockup_detect, uint, 0644);
-MODULE_PARM_DESC(lockup_detect, "firmware lockup detection (config +0x254, read at boot): 0 = off (default: it stopped graphics jobs of more than ~22 ms), 1 = on (iOS)");
+MODULE_PARM_DESC(lockup_detect,
+		 "firmware lockup detection (config +0x254, read at boot): 0 = off (default: it stopped graphics jobs of more than ~22 ms), 1 = on (iOS)");
 
 #define LA_ROOT_A	0x0000
 #define LA_1		0x1140
@@ -56,7 +63,8 @@ MODULE_PARM_DESC(lockup_detect, "firmware lockup detection (config +0x254, read 
 #define LB_LOG_MSG	0x0f2c0
 #define LB_TRACE	0x452c0
 #define LB_STAT		0x47ec0
-#define LB_RING_CTL(n)	(0x4a2c0 + 0x40 * (n))	/* host->FW rings 0..3 (TA, 3D, CL, device control) */
+/* host->FW rings 0..3 (TA, 3D, CL, device control) */
+#define LB_RING_CTL(n)	(0x4a2c0 + 0x40 * (n))
 #define LB_RING(n)	(0x4a3c0 + 0x1400 * (n))
 #define LB_CTX_U32	0x4f3c0
 #define LB_CTX_PC	0x4f400
@@ -161,14 +169,17 @@ static void g4p_power_data(void *p)
 }
 
 /*
- * GPU-BRINGUP 8.46: list A #6 +0x8 (= config +0x4a8 on iOS, accel[0x1b50]) is the MCU fence buffer: at every kick
- * the firmware (fw 0x10021924) programs RGX_CR_MCU_FENCE = (this & ~31) | DM bits, and with 0 it writes 0, so a
- * CDM fence kernel never gets its USC fence acknowledgement. iOS uses a small zeroed heap-4 buffer; any GPU VA
- * mapped before the boot works for bring-up (e.g. a page of the code-heap window, apple-g4p heap_pages).
+ * GPU-BRINGUP 8.46: list A #6 +0x8 (= config +0x4a8 on iOS, accel[0x1b50]) is
+ * the MCU fence buffer: at every kick the firmware (fw 0x10021924) programs
+ * RGX_CR_MCU_FENCE = (this & ~31) | DM bits, and with 0 it writes 0, so a CDM
+ * fence kernel never gets its USC fence acknowledgment. iOS uses a small
+ * zeroed heap-4 buffer; any GPU VA mapped before the boot works for bring-up
+ * (e.g. a page of the code-heap window, apple-g4p heap_pages).
  */
 static unsigned long long mcu_fence_va;
 module_param(mcu_fence_va, ullong, 0644);
-MODULE_PARM_DESC(mcu_fence_va, "GPU VA of the MCU fence buffer given to the firmware (list A #6 +8, config +0x4a8); 0 = none (read at boot)");
+MODULE_PARM_DESC(mcu_fence_va,
+		 "GPU VA of the MCU fence buffer given to the firmware (list A #6 +8, config +0x4a8); 0 = none (read at boot)");
 
 /* list A #7, firmware config (§4) */
 static void g4p_config(struct g4p *g, void *c, const u64 *pio_va)
@@ -187,7 +198,11 @@ static void g4p_config(struct g4p *g, void *c, const u64 *pio_va)
 	}
 	w64(c, 0x190 + 16 * 3, 0x201000000ULL);		/* slot 3 RGXRegs: listed, not mapped */
 	w32(c, 0x190 + 16 * 3 + 0xc, 0x20000);
-	w32(c, 0x250, g->gpc);		/* GPC mode: 1 as iOS for a Fender-script boot (fw_idle), else 0 (direct) */
+	/*
+	 * GPC mode: 1 as iOS for a Fender-script boot (fw_idle), else 0
+	 * (direct)
+	 */
+	w32(c, 0x250, g->gpc);
 	w32(c, 0x254, lockup_detect);	/* lockup detection (8.88: 0 to watch a stalled TA) */
 	w32(c, 0x258, 1);
 	w32(c, 0x274, 1);		/* agf_timeslice */
@@ -228,8 +243,8 @@ static void g4p_config(struct g4p *g, void *c, const u64 *pio_va)
 	w64(c, 0x4d4, g4p_timebase());	/* wake timebase, last before boot */
 }
 
-int g4p_fwinit_build(struct g4p *g, struct g4p_mmu *mmu, struct g4p_fwinit *fi, const struct g4p_bo *image,
-		     u32 *roots)
+int g4p_fwinit_build(struct g4p *g, struct g4p_mmu *mmu, struct g4p_fwinit *fi,
+		     const struct g4p_bo *image, u32 *roots)
 {
 	struct device *dev = g->dev;
 	void *a, *b;
@@ -285,16 +300,22 @@ int g4p_fwinit_build(struct g4p *g, struct g4p_mmu *mmu, struct g4p_fwinit *fi, 
 
 	/* root B (§3, §6.3) */
 	/*
-	 * iOS: 1 = idle power-off enabled: the firmware powers the core off through its Fender window when idle,
-	 * and the Fender wakes it on the next host kick (SNOOP) and replays the boot script. Only with a GPC
-	 * boot (fw_idle); otherwise 0, as a host RGX read of a core the firmware powered off hangs the SoC.
+	 * iOS: 1 = idle power-off enabled: the firmware powers the core off
+	 * through its Fender window when idle, and the Fender wakes it on the
+	 * next host kick (SNOOP) and replays the boot script. Only with a GPC
+	 * boot (fw_idle); otherwise 0, as a host RGX read of a core the
+	 * firmware powered off hangs the SoC.
 	 */
 	w32(b, LB_ROOT_B + 0x028, g->gpc);
 	w32(b, LB_ROOT_B + 0x034, 0x78);	/* gpu_temperature_limit */
-	w32(b, LB_ROOT_B + 0x018, 1);		/* agf_disable_all_context_switch: no context store (no PDS yet) */
+	/* agf_disable_all_context_switch: no context store (no PDS yet) */
+	w32(b, LB_ROOT_B + 0x018, 1);
 	w32(b, LB_ROOT_B + 0x04a, 1);
 	w32(b, LB_ROOT_B + 0xc66, 2746);	/* PowerTarget */
-	/* CLTMPerfMax / PPMPerfLimit: perf state x 100 (iOS 300 = state 3); the firmware's DVFS limit */
+	/*
+	 * CLTMPerfMax / PPMPerfLimit: perf state x 100 (iOS 300 = state 3); the
+	 * firmware's DVFS limit
+	 */
 	w32(b, LB_ROOT_B + 0xc6a, g->gpc ? 100 * g4p_perf_target(g) : 300);
 	w32(b, LB_ROOT_B + 0xc6e, g->gpc ? 100 * g4p_perf_target(g) : 300);
 	w32(b, LB_ROOT_B + 0xd0e, FB(LB_CTX_U32));
@@ -315,7 +336,10 @@ u64 g4p_fwinit_list_a_va(struct g4p_fwinit *fi)
 	return fi->list_a.gpuva;
 }
 
-/* GPC boot: the thermal cap as the firmware's DVFS limit (root B CLTMPerfMax), perf state x 100 */
+/*
+ * GPC boot: the thermal cap as the firmware's DVFS limit (root B CLTMPerfMax),
+ * perf state x 100
+ */
 void g4p_fwinit_perf_limit(struct g4p_fwinit *fi, u32 state)
 {
 	put_unaligned_le32(100 * state, fi->list_b.cpu + LB_ROOT_B + 0xc6a);
@@ -346,9 +370,11 @@ bool g4p_fwinit_event(struct g4p_fwinit *fi, u32 *type, u32 *payload)
 }
 
 /*
- * Queue one 0x14-byte entry on host->firmware ring @ring (0 TA, 1 3D, 2 CL, 3 device control; list B
- * #10..#13 ctl, #14..#17 entries; re/GPU-FW-PROTO.md): ctl +0x00 = firmware read index, +0x10 = host write
- * index, 256 entries. Returns the new write index, or -EBUSY when the ring is full. The caller kicks.
+ * Queue one 0x14-byte entry on host->firmware ring @ring (0 TA, 1 3D, 2 CL, 3
+ * device control; list B #10..#13 ctl, #14..#17 entries; re/GPU-FW-PROTO.md):
+ * ctl +0x00 = firmware read index, +0x10 = host write index, 256 entries.
+ * Returns the new write index, or -EBUSY when the ring is full. The caller
+ * kicks.
  */
 int g4p_fwinit_ring_push(struct g4p_fwinit *fi, unsigned int ring, const u32 *entry)
 {
@@ -374,13 +400,17 @@ u32 g4p_fwinit_ring_read_index(struct g4p_fwinit *fi, unsigned int ring)
 }
 
 /*
- * Tell the firmware the GPU page tables changed (re/GPU-C1-DEBUG.md): at each kick it compares root B's
- * per-context word B#18[0] with its own copy and, on a change in the low field, invalidates the BIF PT
- * cache and TLB (BIF_CTRL_INVAL 0x9), as iOS's AGXFirmware::requestGartInval arranges.
+ * Tell the firmware the GPU page tables changed (re/GPU-C1-DEBUG.md): at each
+ * kick it compares root B's per-context word B#18[0] with its own copy and, on
+ * a change in the low field, invalidates the BIF PT cache and TLB
+ * (BIF_CTRL_INVAL 0x9), as iOS's AGXFirmware::requestGartInval arranges.
  */
 void g4p_fwinit_gart_inval(struct g4p_fwinit *fi, unsigned int ctx)
 {
-	/* 8.77: the kick (fw 0x1001eac4) compares all eight words, one per memory context */
+	/*
+	 * 8.77: the kick (fw 0x1001eac4) compares all eight words, one per
+	 * memory context
+	 */
 	for (unsigned int c = 0; c <= ctx && c < G4P_NR_CTX; c += ctx ? ctx : 1) {
 		void *p = fi->list_b.cpu + LB_CTX_U32 + 4 * c;
 		u32 v = get_unaligned_le32(p);
@@ -391,18 +421,23 @@ void g4p_fwinit_gart_inval(struct g4p_fwinit *fi, unsigned int ctx)
 }
 
 /*
- * R5 (8.77): memory context @ctx's page catalogue in the firmware's context table (root B +0xd12). The
- * firmware loads every entry into CAT_BASE[n] at init (fw 0x100072cc) and one entry on a device-control
- * type 3 {3, n} (fw 0x10003940, also copies context word n and invalidates). 0 = none.
+ * R5 (8.77): memory context @ctx's page catalogue in the firmware's context
+ * table (root B +0xd12). The firmware loads every entry into CAT_BASE[n] at
+ * init (fw 0x100072cc) and one entry on a device-control type 3 {3, n} (fw
+ * 0x10003940, also copies context word n and invalidates). 0 = none.
  */
 void g4p_fwinit_set_ctx(struct g4p_fwinit *fi, unsigned int ctx, u64 pc_dma)
 {
 	if (ctx < G4P_NR_CTX)
 		w64(fi->list_b.cpu, LB_CTX_PC + 8 * ctx, pc_dma);
+	/* the context table before the device-control entry that loads it */
 	wmb();
 }
 
-/* host-bound rings the firmware blocks on when full (trace B#3, statistics B#4): mark everything read */
+/*
+ * host-bound rings the firmware blocks on when full (trace B#3, statistics
+ * B#4): mark everything read
+ */
 void g4p_fwinit_ack_trace_stats(struct g4p_fwinit *fi)
 {
 	void *b = fi->list_b.cpu;
@@ -418,13 +453,17 @@ u32 g4p_fwinit_ring_ctl(struct g4p_fwinit *fi, unsigned int which, unsigned int 
 	return READ_ONCE(*(u32 *)(fi->list_b.cpu + ctl[which] + off));
 }
 
-/* every event-ring entry the firmware has written so far (non-destructive): type and payload words */
+/*
+ * every event-ring entry the firmware has written so far (non-destructive):
+ * type and payload words
+ */
 void g4p_fwinit_show_events(struct seq_file *s, struct g4p_fwinit *fi)
 {
 	void *b = fi->list_b.cpu;
 	u32 wr = READ_ONCE(*(u32 *)(b + LB_EVENT_CTL + 0x10)) & 0xff;
 
-	seq_printf(s, "  event ring: write %u, host read %u\n", wr, get_unaligned_le32(b + LB_EVENT_CTL) & 0xff);
+	seq_printf(s, "  event ring: write %u, host read %u\n", wr,
+		   get_unaligned_le32(b + LB_EVENT_CTL) & 0xff);
 	for (u32 i = 0; i < wr; i++) {
 		const void *e = b + LB_EVENT + EVENT_ENTRY * i;
 
@@ -435,7 +474,10 @@ void g4p_fwinit_show_events(struct seq_file *s, struct g4p_fwinit *fi)
 	}
 }
 
-/* first messages of log sub-ring 0, as text (§7: message +0 level, +4 seq, +8 time, +0x10 text) */
+/*
+ * first messages of log sub-ring 0, as text (§7: message +0 level, +4 seq, +8
+ * time, +0x10 text)
+ */
 void g4p_fwinit_show_log(struct seq_file *s, struct g4p_fwinit *fi)
 {
 	void *b = fi->list_b.cpu;

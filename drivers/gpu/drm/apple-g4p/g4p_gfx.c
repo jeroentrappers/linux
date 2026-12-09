@@ -1,25 +1,36 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple A8 GPU (G4P): C9, a data-driven graphics harness (linux-on-iphone6 re/GPU-BRINGUP.md 8.88).
+ * Apple A8 GPU (G4P): C9, a data-driven graphics harness (linux-on-iphone6
+ * re/GPU-BRINGUP.md 8.88).
  *
- * debugfs apple-g4p/gfx runs /lib/firmware/agx-g4p-gfx.bin against the running firmware boot; gfxout returns what
- * its READ records collected. The image (tools/gpuios/g4pgfx.py) is a header {magic "G4PG", version 1, 0, 0} and
+ * debugfs apple-g4p/gfx runs /lib/firmware/agx-g4p-gfx.bin against the running
+ * firmware boot; gfxout returns what its READ records collected. The image
+ * (tools/gpuios/g4pgfx.py) is a header {magic "G4PG", version 1, 0, 0} and
  * records {u32 type, u32 len, payload[len] padded to 4}:
- *   1 FWPAGES  {u64 gpuva, bytes}: pages in the firmware heaps (kernel context) at gpuva, with that content
- *   2 USERPAGES {u64 gpuva, bytes}: pages in the C9 address space at gpuva (any VA below 64 GiB)
- *   3 CTX      {u32 slot}: load the C9 address space into memory context slot (1..7)
- *   4 PUSH     {u32 ring, u32 kick, u32 entry[5]}: a device ring entry (ring 0 TA, 1 3D, 2 CL), then
- *              MTS_SCHEDULE = kick if non-zero
- *   5 WAIT     {u32 fwaddr, u32 mask, u32 value, u32 timeout_ms}: until (word & mask) == value
- *   6 READ     {u32 where (0 C9's firmware heap pages, 1 C9 space, 2 the driver's own lists A/B), u32 len,
- *              u64 gpuva}: appended to gfxout
- *   7 SLEEP    {u32 ms}
- *   8 PBALLOC  {u32 nblocks, u32 flags (1 = no devctl), u64 desc_va}: the parameter buffer, as iOS's AGXParameterManagementPhysical
- *              does it (8.89): nblocks physically contiguous 128 KiB blocks; descriptors {u32 next FW address,
- *              u32 page[32] = PA >> 12}, 0x84 apart at desc_va (pages FWPAGES put into the shared heap): block 0
- *              alone, blocks 1.. chained; then devctl 12 {12, FW(desc 1), FW(desc 0), 1, 0}
- * Only for bring-up (module parameter experimental), only pages that C9 mapped itself are written or read, and the
- * firmware heap pages must not collide with the driver's own (module parameter ios_layout moves those away).
+ *   1 FWPAGES   {u64 gpuva, bytes}: pages in the firmware heaps (kernel
+ *               context) at gpuva, with that content
+ *   2 USERPAGES {u64 gpuva, bytes}: pages in the C9 address space at gpuva
+ *               (any VA below 64 GiB)
+ *   3 CTX       {u32 slot}: load the C9 address space into memory context
+ *               slot (1..7)
+ *   4 PUSH      {u32 ring, u32 kick, u32 entry[5]}: a device ring entry (ring
+ *               0 TA, 1 3D, 2 CL), then MTS_SCHEDULE = kick if non-zero
+ *   5 WAIT      {u32 fwaddr, u32 mask, u32 value, u32 timeout_ms}: until
+ *               (word & mask) == value
+ *   6 READ      {u32 where (0 C9's firmware heap pages, 1 C9 space, 2 the
+ *               driver's own lists A/B), u32 len, u64 gpuva}: appended to
+ *               gfxout
+ *   7 SLEEP     {u32 ms}
+ *   8 PBALLOC   {u32 nblocks, u32 flags (1 = no devctl), u64 desc_va}: the
+ *               parameter buffer, as iOS's AGXParameterManagementPhysical
+ *               does it (8.89): nblocks physically contiguous 128 KiB
+ *               blocks; descriptors {u32 next FW address, u32 page[32] =
+ *               PA >> 12}, 0x84 apart at desc_va (pages FWPAGES put into the
+ *               shared heap): block 0 alone, blocks 1.. chained; then devctl
+ *               12 {12, FW(desc 1), FW(desc 0), 1, 0}
+ * Only for bring-up (module parameter experimental), only pages that C9 mapped
+ * itself are written or read, and the firmware heap pages must not collide with
+ * the driver's own (module parameter ios_layout moves those away).
  */
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -90,7 +101,7 @@ static int g4p_gfx_user_map(struct g4p *g, struct g4p_gfx *x, struct g4p_gfx_pag
 	}
 	b = x->gib[gi];
 	if (!b) {
-		b = kzalloc(sizeof(*b), GFP_KERNEL);
+		b = kzalloc_obj(*b, GFP_KERNEL);
 		if (!b)
 			return -ENOMEM;
 		b->pd = dma_alloc_coherent(g->dev, SZ_4K, &b->pd_dma, GFP_KERNEL);
@@ -107,18 +118,21 @@ static int g4p_gfx_user_map(struct g4p *g, struct g4p_gfx *x, struct g4p_gfx_pag
 			return -ENOMEM;
 		b->pd[d] = (b->pt_dma[d] & GENMASK_ULL(39, 12)) | 1;
 	}
-	b->pt[d][t] = (p->dma & GENMASK_ULL(39, 12)) | (g4p_boot_heap_pte() & (G4P_PTE_CC | G4P_PTE_SLC_BYPASS)) |
-		      G4P_PTE_VALID;
+	b->pt[d][t] =
+		(p->dma & GENMASK_ULL(39, 12)) |
+		(g4p_boot_heap_pte() & (G4P_PTE_CC | G4P_PTE_SLC_BYPASS)) |
+		G4P_PTE_VALID;
 	return 0;
 }
 
-static int g4p_gfx_page(struct g4p *g, struct g4p_gfx *x, u64 va, bool user, const void *src, size_t n)
+static int g4p_gfx_page(struct g4p *g, struct g4p_gfx *x, u64 va, bool user,
+			const void *src, size_t n)
 {
 	struct g4p_gfx_page *p = g4p_gfx_find(x, va, user);
 	int ret;
 
 	if (!p) {
-		p = kzalloc(sizeof(*p), GFP_KERNEL);
+		p = kzalloc_obj(*p, GFP_KERNEL);
 		if (!p)
 			return -ENOMEM;
 		p->va = va & ~0xfffULL;
@@ -223,7 +237,8 @@ static int g4p_gfx_pballoc(struct g4p *g, struct g4p_gfx *x, unsigned int n, u64
 	for (unsigned int i = 0; i < n; i++) {
 		unsigned int k = x->pb_n + i;
 
-		x->pb_cpu[k] = dma_alloc_coherent(g->dev, G4P_GFX_PB_BLOCK, &x->pb_dma[k], GFP_KERNEL);
+		x->pb_cpu[k] = dma_alloc_coherent(g->dev, G4P_GFX_PB_BLOCK,
+						  &x->pb_dma[k], GFP_KERNEL);
 		if (!x->pb_cpu[k])
 			return -ENOMEM;
 	}
@@ -248,7 +263,8 @@ static int g4p_gfx_pballoc(struct g4p *g, struct g4p_gfx *x, unsigned int n, u64
 	e[4] = 0;
 	dev_info(g->dev, "C9 PB: %u blocks of 128 KiB (first PA %pad), %s {%08x %08x 1 0}\n", n,
 		 &x->pb_dma[x->pb_n - n], flags & 1 ? "no devctl" : "devctl 12", e[1], e[2]);
-	return flags & 1 ? 0 : g4p_boot_devctl5(g, e);	/* flag 1: descriptors only (a type-5 ring record installs them) */
+	/* flag 1: descriptors only (a type-5 ring record installs them) */
+	return flags & 1 ? 0 : g4p_boot_devctl5(g, e);
 }
 
 int g4p_gfx_run(struct g4p *g)
@@ -266,7 +282,7 @@ int g4p_gfx_run(struct g4p *g)
 	if (ret)
 		return ret;
 	if (!g->gfx) {
-		g->gfx = kzalloc(sizeof(*g->gfx), GFP_KERNEL);
+		g->gfx = kzalloc_obj(*g->gfx, GFP_KERNEL);
 		if (!g->gfx) {
 			ret = -ENOMEM;
 			goto out;
@@ -313,7 +329,8 @@ int g4p_gfx_run(struct g4p *g)
 				g4p_boot_fw_pages_changed(g);
 			break;
 		case 3:	/* CTX */
-			if (len < 4 || !x->pc || !get_unaligned_le32(p) || get_unaligned_le32(p) >= G4P_NR_CTX) {
+			if (len < 4 || !x->pc || !get_unaligned_le32(p) ||
+			    get_unaligned_le32(p) >= G4P_NR_CTX) {
 				ret = -EINVAL;
 				break;
 			}
@@ -331,11 +348,15 @@ int g4p_gfx_run(struct g4p *g)
 			for (unsigned int i = 0; i < 5; i++)
 				e[i] = get_unaligned_le32(p + 8 + 4 * i);
 			wmb();	/* everything written so far before the ring entry */
-			ret = g4p_boot_ring_kick(g, get_unaligned_le32(p), e, get_unaligned_le32(p + 4), x->slot);
+			ret = g4p_boot_ring_kick(g, get_unaligned_le32(p), e,
+						 get_unaligned_le32(p + 4),
+						 x->slot);
 			break;
 		}
 		case 5: {	/* WAIT */
-			u32 fa = get_unaligned_le32(p), mask = get_unaligned_le32(p + 4), val = get_unaligned_le32(p + 8);
+			u32 fa = get_unaligned_le32(p),
+			    mask = get_unaligned_le32(p + 4),
+			    val = get_unaligned_le32(p + 8);
 			u32 ms = min(get_unaligned_le32(p + 12), 10000U);
 			u32 *w = g4p_gfx_ptr(x, g4p_fw_to_gpuva(fa), false);
 			unsigned int us;
@@ -346,13 +367,20 @@ int g4p_gfx_run(struct g4p *g)
 			}
 			for (us = 0; us < ms * 1000; us += 50) {
 				if (!(us % 1000))
-					g4p_boot_ack_rings(g);	/* host-bound trace / statistics rings (8.89) */
+					/*
+					 * host-bound trace / statistics rings
+					 * (8.89)
+					 */
+					g4p_boot_ack_rings(g);
 				if ((READ_ONCE(*w) & mask) == val)
 					break;
 				udelay(50);
 			}
-			dev_info(g->dev, "C9 wait %08x & %08x == %08x: %s after %u us (now %08x)\n", fa, mask, val,
-				 us < ms * 1000 ? "done" : "TIMEOUT", us, READ_ONCE(*w));
+			dev_info(g->dev,
+				 "C9 wait %08x & %08x == %08x: %s after %u us (now %08x)\n",
+				fa, mask, val,
+				us < ms * 1000 ? "done" : "TIMEOUT", us,
+				READ_ONCE(*w));
 			break;
 		}
 		case 6:	/* READ */
@@ -360,17 +388,26 @@ int g4p_gfx_run(struct g4p *g)
 				ret = -EINVAL;
 				break;
 			}
+			/* the GPU's writes before copying them out */
 			rmb();
-			ret = g4p_gfx_read(g, x, get_unaligned_le32(p), get_unaligned_le64(p + 8), get_unaligned_le32(p + 4));
+			ret = g4p_gfx_read(g, x, get_unaligned_le32(p),
+					   get_unaligned_le64(p + 8),
+					   get_unaligned_le32(p + 4));
 			break;
 		case 8:	/* PBALLOC */
 			if (len < 16) {
 				ret = -EINVAL;
 				break;
 			}
-			ret = g4p_gfx_pballoc(g, x, get_unaligned_le32(p), get_unaligned_le64(p + 8), get_unaligned_le32(p + 4));
+			ret = g4p_gfx_pballoc(g, x, get_unaligned_le32(p),
+					      get_unaligned_le64(p + 8),
+					      get_unaligned_le32(p + 4));
 			if (ret == -ETIMEDOUT)
-				ret = 0;	/* logged; keep going so that later records show the state */
+				/*
+				 * logged; keep going so that later records show
+				 * the state
+				 */
+				ret = 0;
 			break;
 		case 9: {	/* METAPC: T0/T1 PC and PCX into gfxout and the log */
 			u32 v[4] = { 0 };
@@ -379,7 +416,9 @@ int g4p_gfx_run(struct g4p *g)
 				g4p_boot_meta_core_read(g, t, 5, 0, &v[2 * t]);
 				g4p_boot_meta_core_read(g, t, 5, 1, &v[2 * t + 1]);
 			}
-			dev_info(g->dev, "C9 META: T0 PC %08x PCX %08x, T1 PC %08x PCX %08x\n", v[0], v[1], v[2], v[3]);
+			dev_info(g->dev,
+				 "C9 META: T0 PC %08x PCX %08x, T1 PC %08x PCX %08x\n",
+				v[0], v[1], v[2], v[3]);
 			break;
 		}
 		case 10: {	/* REGS {u32 n, u32 off[n]}: RGX registers into the log */
@@ -390,7 +429,8 @@ int g4p_gfx_run(struct g4p *g)
 				u64 v = 0;
 				int r = g4p_boot_rgx_read(g, off, &v);
 
-				dev_info(g->dev, "C9 RGX %04x = %016llx%s\n", off, v, r ? " (not read)" : "");
+				dev_info(g->dev, "C9 RGX %04x = %016llx%s\n",
+					 off, v, r ? " (not read)" : "");
 			}
 			break;
 		}

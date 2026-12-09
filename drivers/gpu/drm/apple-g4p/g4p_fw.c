@@ -2,14 +2,16 @@
 /*
  * Apple A8 GPU (G4P): META firmware container.
  *
- * Apple ships the GPU firmware (g4p_b0_t0/t1) as a bare Imagination META LDR image, the container that
- * upstream drm/imagination parses in pvr_fw_meta.c (re/GPU-BRINGUP.md 3.2). The user extracts it from
- * their own iOS (re/tools/agxfw.py) and installs it as /lib/firmware/apple/agx-g4p-b0.ldr; it is never
- * redistributed.
+ * Apple ships the GPU firmware (g4p_b0_t0/t1) as a bare Imagination META LDR
+ * image, the container that upstream drm/imagination parses in pvr_fw_meta.c
+ * (re/GPU-BRINGUP.md 3.2). The user extracts it from their own iOS
+ * (re/tools/agxfw.py) and installs it as /lib/firmware/apple/agx-g4p-b0.ldr; it
+ * is never redistributed.
  *
- * This file only parses and lays out the image; it never touches the hardware. As AGXMetaFirmware does
- * (re/GPU-BRINGUP.md 3.3): LOADMEM copies, ZEROMEM clears, CONFIG type 2 writes become boot arguments,
- * START_THREADS records PC/SP, LOADCORE / LOADMMREG are rejected.
+ * This file only parses and lays out the image; it never touches the hardware.
+ * As AGXMetaFirmware does (re/GPU-BRINGUP.md 3.3): LOADMEM copies, ZEROMEM
+ * clears, CONFIG type 2 writes become boot arguments, START_THREADS records
+ * PC/SP, LOADCORE / LOADMMREG are rejected.
  */
 
 #include <linux/align.h>
@@ -59,7 +61,10 @@ struct ldr_l2 {
 #define LDR_END			0xffffffff
 #define LDR_MAX_BLOCKS		4096
 
-/* AGX layout order: region 2 (the 0x4/0xc bootloader segment) first, then 0, 1, 3 */
+/*
+ * AGX layout order: region 2 (the 0x4/0xc bootloader segment) first, then 0, 1,
+ * 3
+ */
 static const unsigned int g4p_region_order[G4P_FW_NR_REGIONS] = { 2, 0, 1, 3 };
 
 static unsigned int g4p_region_of(u32 addr)
@@ -108,8 +113,8 @@ static int g4p_fw_note_range(struct device *dev, struct g4p_fw *fw, u32 addr, u3
 }
 
 /*
- * Walk the L1 chain. Pass 0 sizes the regions and counts CONFIG writes; pass 1 (image != NULL) copies the
- * memory blocks and fills fw->cfg.
+ * Walk the L1 chain. Pass 0 sizes the regions and counts CONFIG writes; pass 1
+ * (image != NULL) copies the memory blocks and fills fw->cfg.
  */
 static int g4p_fw_walk(struct g4p_fw *fw, void *image)
 {
@@ -127,7 +132,8 @@ static int g4p_fw_walk(struct g4p_fw *fw, void *image)
 		u16 cmd;
 		u32 dst;
 
-		if (++n > LDR_MAX_BLOCKS || off > blob->size || blob->size - off < sizeof(*b) || off & 3) {
+		if (++n > LDR_MAX_BLOCKS || off > blob->size ||
+		    blob->size - off < sizeof(*b) || off & 3) {
 			dev_err(dev, "firmware: bad L1 chain at 0x%x\n", off);
 			return -EINVAL;
 		}
@@ -151,7 +157,9 @@ static int g4p_fw_walk(struct g4p_fw *fw, void *image)
 					return ret;
 				fw->nr_loads++;
 			} else {
-				const struct g4p_fw_region *r = &fw->region[g4p_region_of(dst & ~BIT(31))];
+				const struct g4p_fw_region *r =
+					&fw->region[g4p_region_of(dst &
+								  ~BIT(31))];
 
 				memcpy(image + r->offset + ((dst & ~BIT(31)) - r->lo), p, len);
 			}
@@ -164,7 +172,9 @@ static int g4p_fw_walk(struct g4p_fw *fw, void *image)
 					return ret;
 				fw->nr_zeros++;
 			} else {
-				const struct g4p_fw_region *r = &fw->region[g4p_region_of(dst & ~BIT(31))];
+				const struct g4p_fw_region *r =
+					&fw->region[g4p_region_of(dst &
+								  ~BIT(31))];
 
 				memset(image + r->offset + ((dst & ~BIT(31)) - r->lo), 0, len);
 			}
@@ -230,14 +240,16 @@ int g4p_fw_request(struct device *dev, const char *name, struct g4p_fw *fw)
 	fw->dev = dev;
 	ret = request_firmware(&fw->blob, name, dev);
 	if (ret)
-		return dev_err_probe(dev, ret, "firmware %s (extract it from your own iOS: re/tools/agxfw.py)\n",
-				     name);
+		return dev_err_probe(dev, ret,
+				     "firmware %s (extract it from your own iOS: re/tools/agxfw.py)\n",
+			name);
 	ret = -EINVAL;
 	if (fw->blob->size < sizeof(*hdr))
 		goto err;
 	hdr = (const void *)fw->blob->data;
 	fw->dev_id = le32_to_cpu(hdr->dev_id);
-	if (le32_to_cpu(hdr->sl_code) < sizeof(*hdr) || le32_to_cpu(hdr->sl_data) <= le32_to_cpu(hdr->sl_code) ||
+	if (le32_to_cpu(hdr->sl_code) < sizeof(*hdr) ||
+	    le32_to_cpu(hdr->sl_data) <= le32_to_cpu(hdr->sl_code) ||
 	    le32_to_cpu(hdr->sl_data) >= fw->blob->size) {
 		dev_err(dev, "firmware: bad LDR header\n");
 		goto err;
@@ -287,20 +299,26 @@ int g4p_fw_build_image(const struct g4p_fw *fw, void *image, size_t size)
 	if (!fw->blob || size < fw->image_size)
 		return -EINVAL;
 	memset(image, 0, fw->image_size);
-	/* the walk only writes into fw->cfg, which the caller owns through @fw */
+	/*
+	 * the walk only writes into fw->cfg, which the caller owns through @fw
+	 */
 	return g4p_fw_walk((struct g4p_fw *)fw, image);
 }
 
-/* @image: built image or NULL; with it, print a CRC32 per region to check the layout against the host */
+/*
+ * @image: built image or NULL; with it, print a CRC32 per region to check the
+ * layout against the host
+ */
 void g4p_fw_show(struct seq_file *s, const struct g4p_fw *fw, const void *image)
 {
 	if (!fw->blob) {
 		seq_puts(s, "firmware: not loaded\n");
 		return;
 	}
-	seq_printf(s, "firmware: %zu bytes, dev_id 0x%08x, %u blocks (%u load, %u zero, %u comment), %u config writes\n",
-		   fw->blob->size, fw->dev_id, fw->nr_blocks, fw->nr_loads, fw->nr_zeros, fw->nr_comments,
-		   fw->nr_cfg);
+	seq_printf(s,
+		   "firmware: %zu bytes, dev_id 0x%08x, %u blocks (%u load, %u zero, %u comment), %u config writes\n",
+		fw->blob->size, fw->dev_id, fw->nr_blocks, fw->nr_loads,
+		fw->nr_zeros, fw->nr_comments, fw->nr_cfg);
 	for (unsigned int i = 0; i < G4P_FW_NR_REGIONS; i++) {
 		const struct g4p_fw_region *r = &fw->region[i];
 
@@ -309,14 +327,19 @@ void g4p_fw_show(struct seq_file *s, const struct g4p_fw *fw, const void *image)
 		seq_printf(s, "  region %u: 0x%08x..0x%08x (0x%x) at image +0x%zx", i, r->lo, r->hi,
 			   r->hi - r->lo, r->offset);
 		if (image)
-			seq_printf(s, " crc32 0x%08x", crc32_le(~0, image + r->offset, r->hi - r->lo) ^ ~0);
+			seq_printf(s, " crc32 0x%08x",
+				   crc32_le(~0, image + r->offset,
+					    r->hi - r->lo) ^
+					   ~0);
 		seq_putc(s, '\n');
 	}
 	seq_printf(s, "  image 0x%zx bytes\n", fw->image_size);
 	for (unsigned int i = 0; i < fw->nr_threads; i++)
-		seq_printf(s, "  thread %u: pc 0x%08x sp 0x%08x\n", fw->thread[i].thread, fw->thread[i].pc,
+		seq_printf(s, "  thread %u: pc 0x%08x sp 0x%08x\n",
+			   fw->thread[i].thread, fw->thread[i].pc,
 			   fw->thread[i].sp);
 	if (image)
 		for (unsigned int i = 0; i < fw->nr_cfg; i++)
-			seq_printf(s, "  boot arg %2u: [0x%08x] = 0x%08x\n", i, fw->cfg[i].reg, fw->cfg[i].val);
+			seq_printf(s, "  boot arg %2u: [0x%08x] = 0x%08x\n", i,
+				   fw->cfg[i].reg, fw->cfg[i].val);
 }
