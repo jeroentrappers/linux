@@ -276,6 +276,7 @@ struct ajpeg_ctx {
 	bool hdr_seen;
 	u8 codec;			/* decoder: the stream's subsampling (NCODEC: none yet) */
 	bool drain_held;		/* a STOP drain, held over a resolution change */
+	u32 seq_out, seq_cap;		/* the queues' buffer sequence numbers */
 };
 
 /* a decoder OUTPUT buffer's frame header, parsed when queued */
@@ -521,7 +522,15 @@ static u32 ajpeg_raw_size(const struct v4l2_pix_format_mplane *pix, const struct
  */
 static void ajpeg_colorimetry(struct v4l2_pix_format_mplane *pix)
 {
-	pix->colorspace = V4L2_COLORSPACE_JPEG;
+	if (pix->pixelformat == V4L2_PIX_FMT_JPEG) {
+		/* COLORSPACE_JPEG says all of it on the coded side */
+		pix->colorspace = V4L2_COLORSPACE_JPEG;
+		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		pix->quantization = V4L2_QUANTIZATION_DEFAULT;
+		return;
+	}
+	pix->colorspace = V4L2_COLORSPACE_SRGB;
 	pix->xfer_func = V4L2_XFER_FUNC_SRGB;
 	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
 	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
@@ -881,6 +890,8 @@ static void ajpeg_job_end(struct ajpeg_dev *j, bool ok, bool powered)
 	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 	if (src && dst) {
 		v4l2_m2m_buf_copy_metadata(src, dst);
+		src->sequence = ctx->seq_out++;
+		dst->sequence = ctx->seq_cap++;
 		if (ctx->enc) {
 			if (ok && j->bytes && j->bytes <= vb2_plane_size(&dst->vb2_buf, 0))
 				vb2_set_plane_payload(&dst->vb2_buf, 0, j->bytes);
@@ -1037,6 +1048,8 @@ static int ajpeg_buf_prepare(struct vb2_buffer *vb)
 	if (pix->pixelformat != V4L2_PIX_FMT_JPEG &&
 	    vb2_plane_size(vb, 0) < ajpeg_raw_size(pix, ctx->raw))
 		return -EINVAL;
+	if (!out)
+		vbuf->field = V4L2_FIELD_NONE;
 	if (!out || ctx->enc)
 		return 0;
 	/* a JPEG to decode: its frame header, for the size and the subsampling */
@@ -1098,6 +1111,10 @@ static int ajpeg_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	v4l2_m2m_update_start_streaming_state(m2m, q);
 	if (V4L2_TYPE_IS_OUTPUT(q->type))
+		ctx->seq_out = 0;
+	else
+		ctx->seq_cap = 0;
+	if (V4L2_TYPE_IS_OUTPUT(q->type))
 		ctx->drain_held = false;
 	else if (ctx->drain_held && m2m->last_src_buf)
 		m2m->is_draining = true; /* after a resolution change */
@@ -1125,8 +1142,19 @@ static void ajpeg_stop_streaming(struct vb2_queue *q)
 	}
 }
 
+/* progressive pictures only: a client's V4L2_FIELD_ANY becomes NONE */
+static int ajpeg_buf_out_validate(struct vb2_buffer *vb)
+{
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+
+	if (vbuf->field == V4L2_FIELD_ANY)
+		vbuf->field = V4L2_FIELD_NONE;
+	return vbuf->field == V4L2_FIELD_NONE ? 0 : -EINVAL;
+}
+
 static const struct vb2_ops ajpeg_qops = {
 	.queue_setup = ajpeg_queue_setup,
+	.buf_out_validate = ajpeg_buf_out_validate,
 	.buf_prepare = ajpeg_buf_prepare,
 	.buf_queue = ajpeg_buf_queue,
 	.start_streaming = ajpeg_start_streaming,
