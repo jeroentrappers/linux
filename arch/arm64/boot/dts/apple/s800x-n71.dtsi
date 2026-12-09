@@ -230,8 +230,10 @@
  * on UART3: TX 88 and RTS 90, RX and CTS follow them. iOS talks NCI to it
  * from user space at 115200 baud, 8N1 with RTS/CTS, and drives VEN through
  * D2255 GPIO 15 (function-enable), download request on AP GPIO 50 and
- * device wake on AP GPIO 79. No kernel driver binds it yet: the port is a
- * plain tty for user-space bring-up, and line 15 is freed for it.
+ * device wake on AP GPIO 79. The nxp-nci UART driver owns the port and
+ * the three lines. Its host-wake line (D2255 GPIO 5, PMU event
+ * "stockholm") is not described: the PMU GPIO node is not an interrupt
+ * controller, and the UART link doesn't need it while the AP is awake.
  */
 / {
 	aliases {
@@ -257,4 +259,11 @@
 	pinctrl-names = "default";
 	uart-has-rtscts;
 	status = "okay";
+
+	nfc {
+		compatible = "nxp,pn549", "nxp,nxp-nci-uart";
+		enable-gpios = <&pmu_gpio 15 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&pinctrl_ap 50 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl_ap 79 GPIO_ACTIVE_HIGH>;
+	};
 };
