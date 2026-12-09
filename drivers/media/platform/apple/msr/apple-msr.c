@@ -20,8 +20,8 @@
  *
  * The pipeline: read and expand every sample to 10 bits; scale, chroma at its
  * own rate; convert; reduce the chroma to the destination's subsampling;
- * dither; write. RGB is scaled like 4:4:4, and with the converter in use the
- * scalers deliver 4:4:4 too.
+ * round to the destination's depth; write. RGB is scaled like 4:4:4, and
+ * with the converter in use the scalers deliver 4:4:4 too.
  *
  * The register names are working names, read from the iOS driver; so are
  * the values written where only iOS's choice is known.
@@ -140,8 +140,11 @@
 #define MSR_CHROMA_DOWN		0x900
 #define  MSR_CHROMA_DOWN_H	BIT(0)
 #define  MSR_CHROMA_DOWN_V	BIT(1)
+/*
+ * Dither when dropping bits: it adds a bias of about half the dropped step,
+ * so the driver rounds instead.
+ */
 #define MSR_DITHER_CTRL		0xa00
-#define  MSR_DITHER_ENABLE	BIT(0)
 
 /*
  * The vertical scaler at 0x1000, the horizontal one at 0x2000. Each scales
@@ -192,7 +195,6 @@ enum msr_kind {
  * @swizzle: the byte order of a 32-bit RGB format, as the destination's
  *	swizzle register takes it; 0 for the code's own order
  * @kind: YCbCr, RGB or greyscale
- * @depth: bits per colour channel, at least
  * @cpp: bytes per pixel in the first plane
  * @planes: 2 with a plane of interleaved chroma after the luma one, else 1
  * @hsub: horizontal chroma subsampling, 1 without chroma
@@ -203,39 +205,39 @@ struct msr_fmt {
 	u8 code;
 	u32 swizzle;
 	enum msr_kind kind;
-	u8 depth, cpp, planes, hsub, vsub;
+	u8 cpp, planes, hsub, vsub;
 };
 
-#define MSR_YUV_FMT(f, c, d, b, p, h, v) \
-	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .kind = MSR_YUV, .depth = d, .cpp = b, \
+#define MSR_YUV_FMT(f, c, b, p, h, v) \
+	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .kind = MSR_YUV, .cpp = b, \
 	  .planes = p, .hsub = h, .vsub = v }
-#define MSR_RGB_FMT(f, c, s, d, b) \
-	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .swizzle = s, .kind = MSR_RGB, .depth = d, \
-	  .cpp = b, .planes = 1, .hsub = 1, .vsub = 1 }
+#define MSR_RGB_FMT(f, c, s, b) \
+	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .swizzle = s, .kind = MSR_RGB, .cpp = b, \
+	  .planes = 1, .hsub = 1, .vsub = 1 }
 
 /* The codes are the A9's; each format works on either side */
 static const struct msr_fmt msr_formats[] = {
-	MSR_YUV_FMT(NV12, 0x10, 8, 1, 2, 2, 2),
-	MSR_YUV_FMT(NV16, 0x11, 8, 1, 2, 2, 1),
-	MSR_YUV_FMT(NV24, 0x12, 8, 1, 2, 1, 1),
-	MSR_YUV_FMT(YUYV, 0x08, 8, 2, 1, 2, 1),
-	MSR_YUV_FMT(P010, 0x14, 10, 2, 2, 2, 2),	/* 10 bits at the top of 16 */
-	MSR_YUV_FMT(Y210, 0x0c, 10, 4, 1, 2, 1),
-	{ .fourcc = V4L2_PIX_FMT_GREY, .code = 0x0a, .kind = MSR_GREY, .depth = 8, .cpp = 1,
+	MSR_YUV_FMT(NV12, 0x10, 1, 2, 2, 2),
+	MSR_YUV_FMT(NV16, 0x11, 1, 2, 2, 1),
+	MSR_YUV_FMT(NV24, 0x12, 1, 2, 1, 1),
+	MSR_YUV_FMT(YUYV, 0x08, 2, 1, 2, 1),
+	MSR_YUV_FMT(P010, 0x14, 2, 2, 2, 2),	/* 10 bits at the top of 16 */
+	MSR_YUV_FMT(Y210, 0x0c, 4, 1, 2, 1),
+	{ .fourcc = V4L2_PIX_FMT_GREY, .code = 0x0a, .kind = MSR_GREY, .cpp = 1,
 	  .planes = 1, .hsub = 1, .vsub = 1 },
 	/* memory B, G, R, A is 0x03020100 */
-	MSR_RGB_FMT(ABGR32, 0x04, 0x03020100, 8, 4),
-	MSR_RGB_FMT(XBGR32, 0x04, 0x03020100, 8, 4),
-	MSR_RGB_FMT(RGBA32, 0x04, 0x03000102, 8, 4),
-	MSR_RGB_FMT(RGBX32, 0x04, 0x03000102, 8, 4),
-	MSR_RGB_FMT(BGRA32, 0x04, 0x02010003, 8, 4),
-	MSR_RGB_FMT(BGRX32, 0x04, 0x02010003, 8, 4),
-	MSR_RGB_FMT(ARGB32, 0x04, 0x00010203, 8, 4),
-	MSR_RGB_FMT(XRGB32, 0x04, 0x00010203, 8, 4),
-	MSR_RGB_FMT(ARGB2101010, 0x01, 0, 10, 4),
-	MSR_RGB_FMT(RGB565, 0x00, 0, 5, 2),
-	MSR_RGB_FMT(ARGB555, 0x02, 0, 5, 2),
-	MSR_RGB_FMT(XRGB555, 0x02, 0, 5, 2),
+	MSR_RGB_FMT(ABGR32, 0x04, 0x03020100, 4),
+	MSR_RGB_FMT(XBGR32, 0x04, 0x03020100, 4),
+	MSR_RGB_FMT(RGBA32, 0x04, 0x03000102, 4),
+	MSR_RGB_FMT(RGBX32, 0x04, 0x03000102, 4),
+	MSR_RGB_FMT(BGRA32, 0x04, 0x02010003, 4),
+	MSR_RGB_FMT(BGRX32, 0x04, 0x02010003, 4),
+	MSR_RGB_FMT(ARGB32, 0x04, 0x00010203, 4),
+	MSR_RGB_FMT(XRGB32, 0x04, 0x00010203, 4),
+	MSR_RGB_FMT(ARGB2101010, 0x01, 0, 4),
+	MSR_RGB_FMT(RGB565, 0x00, 0, 2),
+	MSR_RGB_FMT(ARGB555, 0x02, 0, 2),
+	MSR_RGB_FMT(XRGB555, 0x02, 0, 2),
 };
 
 /**
@@ -954,7 +956,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	if (df->vsub > p->dvsub)
 		down |= MSR_CHROMA_DOWN_V;
 	msr_w(msr, MSR_CHROMA_DOWN, down);
-	msr_w(msr, MSR_DITHER_CTRL, sf->depth > df->depth ? MSR_DITHER_ENABLE : 0);
+	msr_w(msr, MSR_DITHER_CTRL, 0);
 	msr_w(msr, MSR_ALPHA, alpha);
 	msr_w(msr, MSR_DMA_CFG, MSR_DMA_CFG_DEFAULT);
 	if (turned) {
