@@ -298,6 +298,34 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The JPEG codec: one core of the A10's kind behind a DART of its
+		 * own, both under the PMGR's "jpg" power state.
+		 */
+		dart_jpeg: iommu@207b04000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b04000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 176 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
+		jpeg: jpeg@207b00000 {
+			compatible = "apple,s8000-jpeg";
+			reg = <0x2 0x07b00000 0x0 0x2000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 175 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg 0>;
+			status = "disabled";
+		};
+
 		i2s_switch: syscon@20a003000 {
 			compatible = "apple,s8000-i2s-switch", "syscon";
 			reg = <0x2 0x0a003000 0x0 0x1000>;

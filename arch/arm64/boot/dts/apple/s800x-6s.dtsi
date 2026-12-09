@@ -421,3 +421,11 @@
 &ave {
 	status = "okay";
 };
+
+&dart_jpeg {
+	status = "okay";
+};
+
+&jpeg {
+	status = "okay";
+};
