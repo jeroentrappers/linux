@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple T8010 (A10) JPEG codec: a V4L2 mem2mem JPEG decoder and encoder.
+ * Apple A9 and A10 JPEG codec: a V4L2 mem2mem JPEG decoder and encoder.
  *
  * The A10 has two identical JPEG cores (iOS: AppleJPEGDriver, "jpeg,t8010",
- * hw-type "a0103"), each behind a DART of its own, both under the PMGR's
- * "jpg" power state. They are the block m1n1's proxyclient documents for the
+ * hw-type "a0103", revision register 3), each behind a DART of its own, both
+ * under the PMGR's "jpg" power state. The A9 has one ("jpeg,s8000", hw-type
+ * "a0102", revision 2), which iOS drives with the same code but for a few
+ * registers it sets on revision 2 only. They are the block m1n1's proxyclient documents for the
  * M1 (experiments/jpeg_doc.md): the core parses DQT, DHT, SOF, DRI and SOS
  * of a baseline JPEG itself and writes a whole JPEG when encoding, with the
  * standard Huffman tables and the quantisation tables the driver loads. The
@@ -102,7 +104,8 @@
 #define R_TIMEOUT		0x184
 #define R_HWREV			0x188
 #define R_19C			0x19c
-#define R_RST_LOG		0x1a0
+#define R_RST_LOG		0x1a0	/* A9: a setting, 1 */
+#define R_1A4			0x1a4	/* A9: a setting, 0x20 */
 #define R_ENC_W			0x20c
 #define R_ENC_H			0x210
 #define R_IO_FLAGS		0x1000
@@ -383,6 +386,15 @@ static void ajpeg_defaults(struct ajpeg_dev *j)
 	ajpeg_w(j, R_IRQ_ENABLE, 0);
 }
 
+/* revision 2 (A9): what iOS sets after every power-up and for every decode */
+static void ajpeg_a9_regs(struct ajpeg_dev *j)
+{
+	if (j->hwrev != 2)
+		return;
+	ajpeg_w(j, R_RST_LOG, 1);
+	ajpeg_w(j, R_1A4, 0x20);
+}
+
 /* The block's reset, as iOS does it after power-up and after every job */
 static int ajpeg_reset(struct ajpeg_dev *j)
 {
@@ -414,6 +426,7 @@ static int ajpeg_reset(struct ajpeg_dev *j)
 	if (j->hwrev >= 3)
 		for (i = 0; i < ARRAY_SIZE(zero); i++)
 			ajpeg_w(j, zero[i], 0);
+	ajpeg_a9_regs(j);
 	ajpeg_w(j, R_MODE, 0x143);
 	return 0;
 }
@@ -683,7 +696,14 @@ static int ajpeg_run_decode(struct ajpeg_ctx *ctx, struct vb2_v4l2_buffer *src,
 	ajpeg_w(j, R_118, 0);
 	ajpeg_w(j, R_11C, 1);
 	ajpeg_w(j, R_MODE, (f->hw == F_8888 || f->hw == F_565) ? 0x177 : 0x157);
-	ajpeg_w(j, R_1028, 0x400);
+	if (j->hwrev == 2) {
+		/* as iOS, after the job's registers */
+		ajpeg_w(j, R_19C, 1);
+		ajpeg_w(j, R_1028, 0);
+		ajpeg_a9_regs(j);
+	} else {
+		ajpeg_w(j, R_1028, 0x400);
+	}
 	ajpeg_w(j, R_IO_FLAGS, 0x3f);
 	ajpeg_kick(j);
 	return 0;
@@ -1630,6 +1650,7 @@ static void ajpeg_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id ajpeg_of_match[] = {
+	{ .compatible = "apple,s8000-jpeg" },
 	{ .compatible = "apple,t8010-jpeg" },
 	{}
 };
@@ -1646,5 +1667,5 @@ static struct platform_driver ajpeg_driver = {
 };
 module_platform_driver(ajpeg_driver);
 
-MODULE_DESCRIPTION("Apple T8010 JPEG decoder and encoder");
+MODULE_DESCRIPTION("Apple A9/A10 JPEG decoder and encoder");
 MODULE_LICENSE("GPL");
