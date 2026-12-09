@@ -801,6 +801,8 @@ static u32 msr_init_phase(u32 step)
 	return FIELD_PREP(MSR_SC_INIT, (u32)init & FIELD_MAX(MSR_SC_INIT));
 }
 
+static bool msr_skip_filters;	/* experiment: leave the filter registers alone */
+
 /* One scaler: the filters for its luma and chroma steps, the steps and phases */
 static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
 			       u32 src, u32 dst, u8 ssub, u8 dsub)
@@ -813,7 +815,7 @@ static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
 		msr_w(msr, base + MSR_SC_ENABLE, 0);
 		return;
 	}
-	for (p = 0; p < MSR_FILTER_PHASES; p++) {
+	for (p = 0; p < MSR_FILTER_PHASES && !msr_skip_filters; p++) {
 		msr_filter_phase(step_y, taps, p, y);
 		if (step_c == step_y)
 			memcpy(c, y, sizeof(c));
@@ -916,6 +918,43 @@ static int msr_last_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(msr_last);
 
+/* timing statistics (experiment): sums in ns */
+static struct {
+	u64 n, prog, hw, gap, gapn, thr, thrn;
+	ktime_t run_t0, irq_t, last_irq;
+} msr_st;
+
+static int msr_stats_show(struct seq_file *m, void *v)
+{
+	u64 n = msr_st.n ?: 1;
+
+	seq_printf(m, "frames %llu prog_us %llu hw_us %llu gap_us %llu irq_to_thread_us %llu\n",
+		   msr_st.n, div64_u64(msr_st.prog, n * 1000), div64_u64(msr_st.hw, n * 1000),
+		   div64_u64(msr_st.gap, (msr_st.gapn ?: 1) * 1000),
+		   div64_u64(msr_st.thr, (msr_st.thrn ?: 1) * 1000));
+	return 0;
+}
+
+static int msr_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, msr_stats_show, NULL);
+}
+
+static ssize_t msr_stats_write(struct file *f, const char __user *b, size_t len, loff_t *ppos)
+{
+	memset(&msr_st, 0, sizeof(msr_st));
+	return len;
+}
+
+static const struct file_operations msr_stats_fops = {
+	.owner = THIS_MODULE,
+	.open = msr_stats_open,
+	.read = seq_read,
+	.write = msr_stats_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 static void msr_apply_overrides(struct msr_dev *msr)
 {
 	mutex_lock(&msr_ovr_lock);
@@ -983,6 +1022,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr->crop = *crop;
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
 	/* the buffers' and the registers' writes before the start */
+	msr_st.prog += ktime_to_ns(ktime_sub(ktime_get(), msr_st.run_t0));
 	writel(1, msr->regs + MSR_START);
 }
 
@@ -1045,6 +1085,12 @@ static void msr_device_run(void *priv)
 	unsigned long flags;
 	u32 rotation, alpha;
 
+	msr_st.run_t0 = ktime_get();
+	if (msr_st.last_irq && ktime_us_delta(msr_st.run_t0, msr_st.last_irq) < 100000) {
+		msr_st.gap += ktime_to_ns(ktime_sub(msr_st.run_t0, msr_st.last_irq));
+		msr_st.gapn++;
+	}
+
 	spin_lock_irqsave(&msr->hw_lock, flags);
 	crop = ctx->crop;
 	rotation = ctx->rotation;
@@ -1085,6 +1131,10 @@ static irqreturn_t msr_irq(int irq, void *data)
 			msr_w(msr, MSR_IRQ_EN, 0);
 			msr_w(msr, MSR_IRQ_STATUS, status);
 			msr->irq_status = status;
+			msr_st.irq_t = ktime_get();
+			msr_st.last_irq = msr_st.irq_t;
+			msr_st.hw += ktime_to_ns(ktime_sub(msr_st.irq_t, msr->started));
+			msr_st.n++;
 			ret = IRQ_WAKE_THREAD;
 		}
 	}
@@ -1107,6 +1157,8 @@ static irqreturn_t msr_irq_thread(int irq, void *data)
 	msr_last_st = st;
 	msr_last_dbg = msr_r(msr, MSR_DEBUG_STATUS);
 	msr_last_us = ktime_us_delta(ktime_get(), msr->started);
+	msr_st.thr += ktime_to_ns(ktime_sub(ktime_get(), msr_st.irq_t));
+	msr_st.thrn++;
 	if (ok)
 		dev_dbg(msr->dev, "%ux%u %p4cc -> %ux%u %p4cc: %lld us\n",
 			msr->crop.width, msr->crop.height, &ctx->src->fourcc,
@@ -1652,6 +1704,8 @@ static int msr_probe(struct platform_device *pdev)
 	msr_dbg_dir = debugfs_create_dir(MSR_NAME, NULL);
 	debugfs_create_file("override", 0600, msr_dbg_dir, NULL, &msr_ovr_fops);
 	debugfs_create_file("last", 0400, msr_dbg_dir, NULL, &msr_last_fops);
+	debugfs_create_file("stats", 0600, msr_dbg_dir, NULL, &msr_stats_fops);
+	debugfs_create_bool("skip_filters", 0600, msr_dbg_dir, &msr_skip_filters);
 	dev_dbg(dev, "version %#x: %s\n", version, video_device_node_name(&msr->vdev));
 	return 0;
 
