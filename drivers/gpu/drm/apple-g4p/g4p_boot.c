@@ -18,6 +18,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -1473,8 +1474,9 @@ int g4p_boot_cl_job(struct g4p *g, unsigned int which)
 	u32 entry[5] = { 2 };
 	u32 fcmd, fchan, fa3, *w;
 	void *ctl;
-	unsigned int n = 0, end, hw;
+	unsigned int n = 0, end, hw, limit_us;
 	int wr, cwr, ret;
+	ktime_t start;
 	u32 stamp;
 	bool first;
 
@@ -1674,14 +1676,30 @@ int g4p_boot_cl_job(struct g4p *g, unsigned int which)
 		b->job_n++;
 		return 0;
 	}
-	for (j->us = 0; j->us < (which == 8 ? j->timeout_ms * 1000 : which >= 4 ? 1000000 : 200000); j->us += 20) {
+	limit_us = which == 8 ? j->timeout_ms * 1000 : which >= 4 ? 1000000 : 200000;
+	start = ktime_get();
+	for (;;) {
+		j->us = ktime_us_delta(ktime_get(), start);
 		if (READ_ONCE(*(u32 *)j->misc.cpu) == stamp)
 			break;
 		if (which == 2 && READ_ONCE(*(u32 *)ctl) == (u32)cwr)
 			break;
-		udelay(20);
+		if (j->us >= limit_us)
+			break;
+		/*
+		 * user jobs (C8, under g->lock) sleep after the first 100 us instead of spinning a CPU core for the
+		 * whole job: a 3 minute draw loop cost ~2.4 W more than iOS, which does not spin. The time is measured,
+		 * not counted per iteration: a sleep lasts longer than its range.
+		 */
+		if (which == 8 && j->us >= 100)
+			usleep_range(20, 30);
+		else
+			udelay(20);
 	}
-	udelay(200);
+	if (which == 8)
+		usleep_range(200, 220);
+	else
+		udelay(200);
 	rmb();	/* the firmware writes before reading them */
 	j->which = which;
 	j->ring2_rd = g4p_fwinit_ring_read_index(&b->fi, 2);
@@ -1697,6 +1715,12 @@ int g4p_boot_cl_job(struct g4p *g, unsigned int which)
 		dev_info(g->dev, "C%u: word at GPU VA 0x%llx = 0x%08x (kernel stores 0x%x)\n", which,
 			 (u64)b->pds.gpuva + G4P_C5_OUT, READ_ONCE(*(u32 *)(b->pds.cpu + G4P_C5_OUT)), G4P_C5_VALUE);
 	j->irqs = atomic_read(&g->irq_count) - j->irq0;
+	/* a user job that finished: no diagnostics, its lines at debug level (fbcon drew them for every job) */
+	if (which == 8 && j->stamp0 == stamp) {
+		dev_dbg(g->dev, "C8: %u stream words; done after %u us, %d IRQs\n", n, j->us, j->irqs);
+		b->job_n++;
+		return 0;
+	}
 	if (g4p_rgx_diag_ok(g)) {
 		j->fault[0] = readq(g->rgx + RGX_CR_BIF_FAULT_BANK0_MMU);
 		j->fault[1] = readq(g->rgx + RGX_CR_BIF_FAULT_BANK0_REQ);

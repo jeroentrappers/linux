@@ -19,6 +19,7 @@
  * reads and writes the submitter's address space. Synchronous: the ioctl returns once the 3D stamp is written.
  */
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/dma-mapping.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
@@ -325,7 +326,8 @@ int g4p_render_submit(struct g4p *g, unsigned int ctx, const void *ta, const voi
 		      u32 *elapsed_us)
 {
 	struct g4p_render *r;
-	unsigned int hw = g4p_boot_vm_slot(g, ctx), us;
+	unsigned int hw = g4p_boot_vm_slot(g, ctx), us, next_ack = 0;
+	ktime_t start;
 	u32 e[5], seq, ta_id, td_id, fentry, fhdr, obj, fs_ta, fs_td;
 	volatile u32 *st;
 	void *s;
@@ -427,17 +429,30 @@ int g4p_render_submit(struct g4p *g, unsigned int ctx, const void *ta, const voi
 	}
 	if (ret)
 		return ret;
-	for (us = 0; us < timeout_ms * 1000; us += 50) {
-		if (!(us % 1000))
-			g4p_boot_ack_rings(g);	/* host-bound trace / statistics rings (8.89) */
+	start = ktime_get();
+	for (;;) {
+		us = ktime_us_delta(ktime_get(), start);
+		if (us >= next_ack) {
+			g4p_boot_ack_rings(g);	/* host-bound trace / statistics rings (8.89), every millisecond */
+			next_ack = us + 1000;
+		}
 		if (READ_ONCE(st[1]) == seq)
 			break;
-		udelay(50);
+		if (us >= timeout_ms * 1000)
+			break;
+		/*
+		 * under g->lock: sleep after the first 100 us instead of spinning a CPU core for the whole render (the
+		 * time is measured: a sleep lasts longer than its range)
+		 */
+		if (us >= 100)
+			usleep_range(40, 60);
+		else
+			udelay(50);
 	}
 	rmb();
 	*elapsed_us = us;
 	*status = READ_ONCE(st[1]) == seq ? 0 : READ_ONCE(st[0]) == seq ? 2 : 1;
-	dev_info(g->dev, "render %u (ctx %u slot %u%s): TA stamp %u, 3D stamp %u after %u us\n", seq, ctx, hw,
+	dev_printk(*status ? KERN_INFO : KERN_DEBUG, g->dev, "render %u (ctx %u slot %u%s): TA stamp %u, 3D stamp %u after %u us\n", seq, ctx, hw,
 		 install ? ", PB installed" : "", READ_ONCE(st[0]), READ_ONCE(st[1]), us);
 	if (*status) {	/* where the firmware is, and how far it read the channel rings */
 		u32 v[4] = { 0 };
