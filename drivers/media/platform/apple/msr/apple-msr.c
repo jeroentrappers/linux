@@ -49,6 +49,9 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
 
 #include "apple-msr-filters.h"
 
@@ -516,6 +519,100 @@ static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
 	msr_w(msr, base + MSR_SC_ENABLE, 1);
 }
 
+/*
+ * Experiment hook (not for upstream): debugfs apple-msr/override takes
+ * "off=val off=val ..." register writes applied after a frame is programmed,
+ * just before it starts; "off|=val" ORs into what the driver wrote. An empty
+ * write clears it. apple-msr/last holds the last frame's IRQ status, debug
+ * status and time.
+ */
+#define MSR_OVR_MAX	64
+static struct {
+	unsigned int n;
+	u32 off[MSR_OVR_MAX], val[MSR_OVR_MAX];
+	bool orv[MSR_OVR_MAX];
+} msr_ovr;
+static u32 msr_last_st, msr_last_dbg;
+static s64 msr_last_us;
+static DEFINE_MUTEX(msr_ovr_lock);
+static struct dentry *msr_dbg_dir;
+
+static ssize_t msr_ovr_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
+{
+	char *buf, *p, *tok;
+	unsigned int n = 0;
+
+	if (len > 4096)
+		return -EINVAL;
+	buf = memdup_user_nul(ubuf, len);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	mutex_lock(&msr_ovr_lock);
+	p = buf;
+	while ((tok = strsep(&p, " \t\n")) && n < MSR_OVR_MAX) {
+		char *eq = strchr(tok, '=');
+		bool orv = false;
+		u32 off, val;
+
+		if (!*tok || !eq)
+			continue;
+		*eq = 0;
+		if (eq > tok && eq[-1] == '|') {
+			eq[-1] = 0;
+			orv = true;
+		}
+		if (kstrtou32(tok, 0, &off) || kstrtou32(eq + 1, 0, &val) || off >= 0x4000 || off & 3)
+			continue;
+		msr_ovr.off[n] = off;
+		msr_ovr.val[n] = val;
+		msr_ovr.orv[n] = orv;
+		n++;
+	}
+	msr_ovr.n = n;
+	mutex_unlock(&msr_ovr_lock);
+	kfree(buf);
+	return len;
+}
+
+static int msr_ovr_show(struct seq_file *m, void *v)
+{
+	mutex_lock(&msr_ovr_lock);
+	for (unsigned int i = 0; i < msr_ovr.n; i++)
+		seq_printf(m, "%#x%s=%#x\n", msr_ovr.off[i], msr_ovr.orv[i] ? "|" : "", msr_ovr.val[i]);
+	mutex_unlock(&msr_ovr_lock);
+	return 0;
+}
+
+static int msr_ovr_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, msr_ovr_show, NULL);
+}
+
+static const struct file_operations msr_ovr_fops = {
+	.owner = THIS_MODULE,
+	.open = msr_ovr_open,
+	.read = seq_read,
+	.write = msr_ovr_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int msr_last_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "irq %#x debug %#x us %lld\n", msr_last_st, msr_last_dbg, msr_last_us);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(msr_last);
+
+static void msr_apply_overrides(struct msr_dev *msr)
+{
+	mutex_lock(&msr_ovr_lock);
+	for (unsigned int i = 0; i < msr_ovr.n; i++)
+		msr_w(msr, msr_ovr.off[i], msr_ovr.orv[i] ?
+		      msr_r(msr, msr_ovr.off[i]) | msr_ovr.val[i] : msr_ovr.val[i]);
+	mutex_unlock(&msr_ovr_lock);
+}
+
 static void msr_run_frame(struct msr_ctx *ctx, const struct v4l2_rect *crop, u32 rotation,
 			  struct vb2_v4l2_buffer *src, struct vb2_v4l2_buffer *dst)
 {
@@ -548,6 +645,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct v4l2_rect *crop, u32
 	msr_w(msr, MSR_IRQ_STATUS, MSR_IRQ_ALL);
 	msr_w(msr, MSR_IRQ_EN, MSR_IRQ_ALL);
 	msr_w(msr, MSR_UPDATE_MASK, MSR_UPDATE_ALL);
+	msr_apply_overrides(msr);
 
 	spin_lock_irqsave(&msr->hw_lock, flags);
 	msr->cur = ctx;
@@ -674,6 +772,9 @@ static irqreturn_t msr_irq_thread(int irq, void *data)
 		return IRQ_HANDLED;
 	cancel_delayed_work(&msr->watchdog);
 	ok = (st & MSR_IRQ_DONE) && !(st & MSR_IRQ_ERRORS);
+	msr_last_st = st;
+	msr_last_dbg = msr_r(msr, MSR_DEBUG_STATUS);
+	msr_last_us = ktime_us_delta(ktime_get(), msr->started);
 	if (ok)
 		dev_dbg(msr->dev, "%ux%u %p4cc -> %ux%u %p4cc: %lld us\n",
 			msr->crop.width, msr->crop.height, &ctx->src->fourcc,
@@ -696,6 +797,9 @@ static void msr_watchdog(struct work_struct *work)
 	ctx = msr_take_frame(msr, &st, MSR_TIMEOUT_MS);
 	if (!ctx)
 		return;
+	msr_last_st = 0xdead;
+	msr_last_dbg = msr_r(msr, MSR_DEBUG_STATUS);
+	msr_last_us = -1;
 	dev_err(msr->dev, "frame timed out: irq status %#x, debug %#x\n",
 		msr_r(msr, MSR_IRQ_STATUS), msr_r(msr, MSR_DEBUG_STATUS));
 	msr_frame_end(msr, ctx, VB2_BUF_STATE_ERROR);
@@ -1180,6 +1284,9 @@ static int msr_probe(struct platform_device *pdev)
 		goto err_m2m;
 	}
 
+	msr_dbg_dir = debugfs_create_dir(MSR_NAME, NULL);
+	debugfs_create_file("override", 0600, msr_dbg_dir, NULL, &msr_ovr_fops);
+	debugfs_create_file("last", 0400, msr_dbg_dir, NULL, &msr_last_fops);
 	dev_dbg(dev, "version %#x: %s\n", version, video_device_node_name(&msr->vdev));
 	return 0;
 
@@ -1194,6 +1301,7 @@ static void msr_remove(struct platform_device *pdev)
 {
 	struct msr_dev *msr = platform_get_drvdata(pdev);
 
+	debugfs_remove_recursive(msr_dbg_dir);
 	video_unregister_device(&msr->vdev);
 	/* no new jobs; a frame in flight ends, by its interrupt or the watchdog */
 	v4l2_m2m_suspend(msr->m2m);
