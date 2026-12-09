@@ -1133,8 +1133,11 @@ static u32 msr_border_color(const struct msr_fmt *df, const struct v4l2_pix_form
 			c[i] = DIV_S64_ROUND_CLOSEST(v, MSR_Q_ONE);
 		}
 	}
-	for (i = 0; i < 3; i++)
-		c[i] = clamp(DIV_ROUND_CLOSEST(c[i] * 1023, MSR_Q_ONE), 0, 1023);
+	/* 8 bits, as the colour comes, widened as the block widens samples */
+	for (i = 0; i < 3; i++) {
+		c[i] = clamp(DIV_ROUND_CLOSEST(c[i] * 255, MSR_Q_ONE), 0, 255);
+		c[i] = c[i] << 2 | c[i] >> 6;
+	}
 	return MSR_BORDER_ENABLE | MSR_BORDER_ALPHA | FIELD_PREP(MSR_BORDER_C0, c[0]) |
 	       FIELD_PREP(MSR_BORDER_C1, c[1]) | FIELD_PREP(MSR_BORDER_C2, c[2]);
 }
