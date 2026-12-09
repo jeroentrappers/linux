@@ -11,10 +11,11 @@
  * surfaces and the scalers, starts a frame, and one interrupt ends it.
  *
  * This driver scales and converts between 8-bit YCbCr in two planes: NV12,
- * NV16 and NV24, by up to 4:1 either way in each plane. The source can be
- * cropped. Each filter is computed for the exact scale ratio and uses all
- * the taps. The block's colour space converter, dither, rotation and RGB
- * formats are not used yet, so the pictures keep their colorimetry.
+ * NV16 and NV24, by up to 4:1 either way in each plane, and rotates and
+ * flips. The source can be cropped. Each filter is computed for the exact
+ * scale ratio and uses all the taps. The block's colour space converter,
+ * dither and RGB formats are not used yet, so the pictures keep their
+ * colorimetry.
  *
  * The register names are working names, read from the iOS driver; so are
  * the values written where only iOS's choice is known.
@@ -40,15 +41,14 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-fh.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
-#include <linux/debugfs.h>
-#include <linux/seq_file.h>
-#include <linux/uaccess.h>
 
 #include "apple-msr-filters.h"
 
@@ -95,7 +95,15 @@
 #define   MSR_PL_SIZE_W		GENMASK(14, 0)
 #define   MSR_PL_SIZE_H		GENMASK(30, 16)
 
+/*
+ * The destination is the source flipped top to bottom if VFLIP is set, then
+ * turned clockwise by a number of quarter turns. The scalers work before the
+ * turn: with an odd number of quarters, the vertical scaler makes the
+ * destination's width and the horizontal one its height.
+ */
 #define MSR_ROTATION		0x300
+#define  MSR_ROT_QUARTERS	GENMASK(1, 0)
+#define  MSR_ROT_VFLIP		BIT(2)
 #define MSR_CSC_CTRL		0x600
 #define MSR_DITHER_CTRL		0xa00
 
@@ -198,6 +206,12 @@ struct msr_dev {
  * @src: the source's pixel format
  * @dst: the destination's pixel format
  * @crop: the part of the source that is scaled, under &msr_dev.hw_lock
+ * @rotation: the rotation register's value, under &msr_dev.hw_lock
+ * @turned: the destination is turned by 90 or 270 degrees
+ * @hdl: the controls
+ * @rotate: the rotate control
+ * @hflip: the horizontal flip control
+ * @vflip: the vertical flip control
  * @osequence: the next OUTPUT buffer's sequence number
  * @csequence: the next CAPTURE buffer's sequence number
  */
@@ -208,7 +222,23 @@ struct msr_ctx {
 	struct v4l2_pix_format_mplane cap_fmt;
 	const struct msr_fmt *src, *dst;
 	struct v4l2_rect crop;
+	u32 rotation;
+	bool turned;
+	struct v4l2_ctrl_handler hdl;
+	struct v4l2_ctrl *rotate, *hflip, *vflip;
 	u32 osequence, csequence;
+};
+
+/**
+ * struct msr_orient - the destination in the source's orientation
+ * @w: the destination length along the source's rows
+ * @h: the destination length along the source's columns
+ * @hsub: the destination's chroma subsampling along the source's rows
+ * @vsub: the destination's chroma subsampling along the source's columns
+ */
+struct msr_orient {
+	u32 w, h;
+	u8 hsub, vsub;
 };
 
 static inline void msr_w(struct msr_dev *msr, u32 reg, u32 val)
@@ -235,6 +265,13 @@ static const struct msr_fmt *msr_find_fmt(u32 fourcc)
 }
 
 /* ---- geometry ---- */
+
+static struct msr_orient msr_orient(u32 dw, u32 dh, const struct msr_fmt *df, bool turned)
+{
+	if (turned)
+		return (struct msr_orient){ dh, dw, df->vsub, df->hsub };
+	return (struct msr_orient){ dw, dh, df->hsub, df->vsub };
+}
 
 /* The chroma pitch: V4L2 derives it from the luma one */
 static u32 msr_pitch_c(const struct msr_fmt *f, u32 bpl)
@@ -328,11 +365,13 @@ static void msr_fill(struct v4l2_pix_format_mplane *pix, const struct msr_fmt *f
 /* A crop rectangle inside the source, that scales to the destination */
 static void msr_adjust_crop(struct msr_ctx *ctx, struct v4l2_rect *r)
 {
+	struct msr_orient o = msr_orient(ctx->cap_fmt.width, ctx->cap_fmt.height, ctx->dst,
+					 ctx->turned);
 	u32 sw = ctx->out_fmt.width, sh = ctx->out_fmt.height;
 	u32 wmin, wmax, hmin, hmax, w, h;
 
-	msr_src_range(ctx->cap_fmt.width, ctx->src->hsub, ctx->dst->hsub, &wmin, &wmax);
-	msr_src_range(ctx->cap_fmt.height, ctx->src->vsub, ctx->dst->vsub, &hmin, &hmax);
+	msr_src_range(o.w, ctx->src->hsub, o.hsub, &wmin, &wmax);
+	msr_src_range(o.h, ctx->src->vsub, o.vsub, &hmin, &hmax);
 	w = clamp_t(u32, ALIGN(r->width, 2), MSR_MIN_SIZE, sw);
 	h = clamp_t(u32, ALIGN(r->height, 2), MSR_MIN_SIZE, sh);
 	w = min(clamp(w, wmin, wmax), sw);
@@ -477,101 +516,7 @@ static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
 	msr_w(msr, base + MSR_SC_ENABLE, 1);
 }
 
-/*
- * Experiment hook (not for upstream): debugfs apple-msr/override takes
- * "off=val off=val ..." register writes applied after a frame is programmed,
- * just before it starts; "off|=val" ORs into what the driver wrote. An empty
- * write clears it. apple-msr/last holds the last frame's IRQ status, debug
- * status and time.
- */
-#define MSR_OVR_MAX	64
-static struct {
-	unsigned int n;
-	u32 off[MSR_OVR_MAX], val[MSR_OVR_MAX];
-	bool orv[MSR_OVR_MAX];
-} msr_ovr;
-static u32 msr_last_st, msr_last_dbg;
-static s64 msr_last_us;
-static DEFINE_MUTEX(msr_ovr_lock);
-static struct dentry *msr_dbg_dir;
-
-static ssize_t msr_ovr_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
-{
-	char *buf, *p, *tok;
-	unsigned int n = 0;
-
-	if (len > 4096)
-		return -EINVAL;
-	buf = memdup_user_nul(ubuf, len);
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
-	mutex_lock(&msr_ovr_lock);
-	p = buf;
-	while ((tok = strsep(&p, " \t\n")) && n < MSR_OVR_MAX) {
-		char *eq = strchr(tok, '=');
-		bool orv = false;
-		u32 off, val;
-
-		if (!*tok || !eq)
-			continue;
-		*eq = 0;
-		if (eq > tok && eq[-1] == '|') {
-			eq[-1] = 0;
-			orv = true;
-		}
-		if (kstrtou32(tok, 0, &off) || kstrtou32(eq + 1, 0, &val) || off >= 0x4000 || off & 3)
-			continue;
-		msr_ovr.off[n] = off;
-		msr_ovr.val[n] = val;
-		msr_ovr.orv[n] = orv;
-		n++;
-	}
-	msr_ovr.n = n;
-	mutex_unlock(&msr_ovr_lock);
-	kfree(buf);
-	return len;
-}
-
-static int msr_ovr_show(struct seq_file *m, void *v)
-{
-	mutex_lock(&msr_ovr_lock);
-	for (unsigned int i = 0; i < msr_ovr.n; i++)
-		seq_printf(m, "%#x%s=%#x\n", msr_ovr.off[i], msr_ovr.orv[i] ? "|" : "", msr_ovr.val[i]);
-	mutex_unlock(&msr_ovr_lock);
-	return 0;
-}
-
-static int msr_ovr_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, msr_ovr_show, NULL);
-}
-
-static const struct file_operations msr_ovr_fops = {
-	.owner = THIS_MODULE,
-	.open = msr_ovr_open,
-	.read = seq_read,
-	.write = msr_ovr_write,
-	.llseek = seq_lseek,
-	.release = single_release,
-};
-
-static int msr_last_show(struct seq_file *m, void *v)
-{
-	seq_printf(m, "irq %#x debug %#x us %lld\n", msr_last_st, msr_last_dbg, msr_last_us);
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(msr_last);
-
-static void msr_apply_overrides(struct msr_dev *msr)
-{
-	mutex_lock(&msr_ovr_lock);
-	for (unsigned int i = 0; i < msr_ovr.n; i++)
-		msr_w(msr, msr_ovr.off[i], msr_ovr.orv[i] ?
-		      msr_r(msr, msr_ovr.off[i]) | msr_ovr.val[i] : msr_ovr.val[i]);
-	mutex_unlock(&msr_ovr_lock);
-}
-
-static void msr_run_frame(struct msr_ctx *ctx, const struct v4l2_rect *crop,
+static void msr_run_frame(struct msr_ctx *ctx, const struct v4l2_rect *crop, u32 rotation,
 			  struct vb2_v4l2_buffer *src, struct vb2_v4l2_buffer *dst)
 {
 	struct msr_dev *msr = ctx->msr;
@@ -583,6 +528,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct v4l2_rect *crop,
 	dma_addr_t d = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	dma_addr_t sc = s + sbpl * ctx->out_fmt.height;
 	dma_addr_t dc = d + dbpl * dh;
+	struct msr_orient o = msr_orient(dw, dh, df, rotation & 1);
 	unsigned long flags;
 
 	/* the crop moves the plane addresses: left and top are even */
@@ -591,18 +537,17 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct v4l2_rect *crop,
 
 	msr_program_surface(msr, MSR_SRC, sf, sbpl, s, sc, crop->width, crop->height);
 	msr_program_surface(msr, MSR_DST, df, dbpl, d, dc, dw, dh);
-	msr_w(msr, MSR_ROTATION, 0);
+	msr_w(msr, MSR_ROTATION, rotation);
 	msr_w(msr, MSR_CSC_CTRL, 0);
 	msr_w(msr, MSR_DITHER_CTRL, 0);
 	msr_w(msr, MSR_ALPHA, MSR_ALPHA_OPAQUE);
 	msr_w(msr, MSR_DMA_CFG, MSR_DMA_CFG_DEFAULT);
-	msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, crop->height, dh, sf->vsub, df->vsub);
-	msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, crop->width, dw, sf->hsub, df->hsub);
+	msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, crop->height, o.h, sf->vsub, o.vsub);
+	msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, crop->width, o.w, sf->hsub, o.hsub);
 
 	msr_w(msr, MSR_IRQ_STATUS, MSR_IRQ_ALL);
 	msr_w(msr, MSR_IRQ_EN, MSR_IRQ_ALL);
 	msr_w(msr, MSR_UPDATE_MASK, MSR_UPDATE_ALL);
-	msr_apply_overrides(msr);
 
 	spin_lock_irqsave(&msr->hw_lock, flags);
 	msr->cur = ctx;
@@ -667,16 +612,20 @@ static void msr_device_run(void *priv)
 	struct msr_dev *msr = ctx->msr;
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	struct msr_orient o;
 	struct v4l2_rect crop;
 	unsigned long flags;
+	u32 rotation;
 
 	spin_lock_irqsave(&msr->hw_lock, flags);
 	crop = ctx->crop;
+	rotation = ctx->rotation;
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
 
 	/* a format or crop set while the other queue streamed can be out of range */
-	if (!msr_scale_ok(crop.width, ctx->cap_fmt.width, ctx->src->hsub, ctx->dst->hsub) ||
-	    !msr_scale_ok(crop.height, ctx->cap_fmt.height, ctx->src->vsub, ctx->dst->vsub)) {
+	o = msr_orient(ctx->cap_fmt.width, ctx->cap_fmt.height, ctx->dst, rotation & 1);
+	if (!msr_scale_ok(crop.width, o.w, ctx->src->hsub, o.hsub) ||
+	    !msr_scale_ok(crop.height, o.h, ctx->src->vsub, o.vsub)) {
 		dev_dbg(msr->dev, "cannot scale %ux%u %p4cc to %ux%u %p4cc\n", crop.width,
 			crop.height, &ctx->src->fourcc, ctx->cap_fmt.width, ctx->cap_fmt.height,
 			&ctx->dst->fourcc);
@@ -688,7 +637,7 @@ static void msr_device_run(void *priv)
 		return;
 	}
 	msr_reset(msr);
-	msr_run_frame(ctx, &crop, src, dst);
+	msr_run_frame(ctx, &crop, rotation, src, dst);
 	mod_delayed_work(system_wq, &msr->watchdog, msecs_to_jiffies(MSR_TIMEOUT_MS));
 }
 
@@ -725,9 +674,6 @@ static irqreturn_t msr_irq_thread(int irq, void *data)
 		return IRQ_HANDLED;
 	cancel_delayed_work(&msr->watchdog);
 	ok = (st & MSR_IRQ_DONE) && !(st & MSR_IRQ_ERRORS);
-	msr_last_st = st;
-	msr_last_dbg = msr_r(msr, MSR_DEBUG_STATUS);
-	msr_last_us = ktime_us_delta(ktime_get(), msr->started);
 	if (ok)
 		dev_dbg(msr->dev, "%ux%u %p4cc -> %ux%u %p4cc: %lld us\n",
 			msr->crop.width, msr->crop.height, &ctx->src->fourcc,
@@ -750,9 +696,6 @@ static void msr_watchdog(struct work_struct *work)
 	ctx = msr_take_frame(msr, &st, MSR_TIMEOUT_MS);
 	if (!ctx)
 		return;
-	msr_last_st = 0xdead;
-	msr_last_dbg = msr_r(msr, MSR_DEBUG_STATUS);
-	msr_last_us = -1;
 	dev_err(msr->dev, "frame timed out: irq status %#x, debug %#x\n",
 		msr_r(msr, MSR_IRQ_STATUS), msr_r(msr, MSR_DEBUG_STATUS));
 	msr_frame_end(msr, ctx, VB2_BUF_STATE_ERROR);
@@ -914,8 +857,13 @@ static const struct msr_fmt *msr_try(struct msr_ctx *ctx, struct v4l2_format *f)
 		msr_colorimetry(pix);
 	} else {
 		/* a size the source crop scales to, in luma and chroma */
-		msr_dst_range(ctx->crop.width, ctx->src->hsub, fmt->hsub, &wmin, &wmax);
-		msr_dst_range(ctx->crop.height, ctx->src->vsub, fmt->vsub, &hmin, &hmax);
+		if (ctx->turned) {
+			msr_dst_range(ctx->crop.height, ctx->src->vsub, fmt->hsub, &wmin, &wmax);
+			msr_dst_range(ctx->crop.width, ctx->src->hsub, fmt->vsub, &hmin, &hmax);
+		} else {
+			msr_dst_range(ctx->crop.width, ctx->src->hsub, fmt->hsub, &wmin, &wmax);
+			msr_dst_range(ctx->crop.height, ctx->src->vsub, fmt->vsub, &hmin, &hmax);
+		}
 		pix->width = clamp(pix->width, wmin, wmax);
 		pix->height = clamp(pix->height, hmin, hmax);
 		msr_fill(pix, fmt);
@@ -1000,6 +948,71 @@ static int msr_s_selection(struct file *file, void *priv, struct v4l2_selection 
 	return 0;
 }
 
+/* ---- controls ---- */
+
+/*
+ * The flips apply to the source, then the rotation. A horizontal flip is a
+ * vertical one and a half turn.
+ */
+static u32 msr_rotation(int degrees, bool hflip, bool vflip)
+{
+	u32 quarters = degrees / 90 + (hflip ? 2 : 0);
+
+	return FIELD_PREP(MSR_ROT_QUARTERS, quarters & 3) |
+	       (hflip != vflip ? MSR_ROT_VFLIP : 0);
+}
+
+static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct msr_ctx *ctx = container_of(ctrl->handler, struct msr_ctx, hdl);
+	int degrees = ctrl->id == V4L2_CID_ROTATE ? ctrl->val : ctx->rotate->cur.val;
+	bool hflip = ctrl->id == V4L2_CID_HFLIP ? ctrl->val : ctx->hflip->cur.val;
+	bool vflip = ctrl->id == V4L2_CID_VFLIP ? ctrl->val : ctx->vflip->cur.val;
+	bool turned = degrees == 90 || degrees == 270;
+	unsigned long flags;
+
+	if (turned != ctx->turned) {
+		struct v4l2_format cf = {
+			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+			.fmt.pix_mp = ctx->cap_fmt,
+		};
+
+		/* the destination's size turns with it */
+		if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
+			return -EBUSY;
+		ctx->turned = turned;
+		swap(cf.fmt.pix_mp.width, cf.fmt.pix_mp.height);
+		msr_try(ctx, &cf);
+		ctx->cap_fmt = cf.fmt.pix_mp;
+	}
+	spin_lock_irqsave(&ctx->msr->hw_lock, flags);
+	ctx->rotation = msr_rotation(degrees, hflip, vflip);
+	spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops msr_ctrl_ops = {
+	.s_ctrl = msr_s_ctrl,
+};
+
+static int msr_ctrls_init(struct msr_ctx *ctx)
+{
+	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
+
+	v4l2_ctrl_handler_init(hdl, 3);
+	ctx->rotate = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
+	ctx->hflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
+	ctx->vflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
+	if (hdl->error) {
+		int ret = hdl->error;
+
+		v4l2_ctrl_handler_free(hdl);
+		return ret;
+	}
+	ctx->fh.ctrl_handler = hdl;
+	return 0;
+}
+
 static const struct v4l2_ioctl_ops msr_ioctl_ops = {
 	.vidioc_querycap = msr_querycap,
 	.vidioc_enum_fmt_vid_cap = msr_enum_fmt,
@@ -1023,6 +1036,8 @@ static const struct v4l2_ioctl_ops msr_ioctl_ops = {
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
 /* ---- files ---- */
@@ -1050,15 +1065,23 @@ static int msr_open(struct file *file)
 	msr_colorimetry(&ctx->out_fmt);
 	ctx->cap_fmt = ctx->out_fmt;
 	ctx->crop = (struct v4l2_rect){ 0, 0, ctx->out_fmt.width, ctx->out_fmt.height };
+	ret = msr_ctrls_init(ctx);
+	if (ret)
+		goto err_fh;
 	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(msr->m2m, ctx, msr_queue_init);
 	if (IS_ERR(ctx->fh.m2m_ctx)) {
 		ret = PTR_ERR(ctx->fh.m2m_ctx);
-		v4l2_fh_exit(&ctx->fh);
-		kfree(ctx);
-		return ret;
+		goto err_ctrls;
 	}
 	v4l2_fh_add(&ctx->fh, file);
 	return 0;
+
+err_ctrls:
+	v4l2_ctrl_handler_free(&ctx->hdl);
+err_fh:
+	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx);
+	return ret;
 }
 
 static int msr_release(struct file *file)
@@ -1070,6 +1093,7 @@ static int msr_release(struct file *file)
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mutex_unlock(&msr->lock);
 	v4l2_fh_del(&ctx->fh, file);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
 	return 0;
@@ -1156,9 +1180,6 @@ static int msr_probe(struct platform_device *pdev)
 		goto err_m2m;
 	}
 
-	msr_dbg_dir = debugfs_create_dir(MSR_NAME, NULL);
-	debugfs_create_file("override", 0600, msr_dbg_dir, NULL, &msr_ovr_fops);
-	debugfs_create_file("last", 0400, msr_dbg_dir, NULL, &msr_last_fops);
 	dev_dbg(dev, "version %#x: %s\n", version, video_device_node_name(&msr->vdev));
 	return 0;
 
@@ -1173,7 +1194,6 @@ static void msr_remove(struct platform_device *pdev)
 {
 	struct msr_dev *msr = platform_get_drvdata(pdev);
 
-	debugfs_remove_recursive(msr_dbg_dir);
 	video_unregister_device(&msr->vdev);
 	/* no new jobs; a frame in flight ends, by its interrupt or the watchdog */
 	v4l2_m2m_suspend(msr->m2m);
