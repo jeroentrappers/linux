@@ -100,9 +100,10 @@
 
 /*
  * The destination is the source turned clockwise by a number of quarter
- * turns, then flipped top to bottom if VFLIP is set. The scalers work before
- * the turn: with an odd number of quarters, the vertical scaler makes the
- * destination's width and the horizontal one its height.
+ * turns, then flipped top to bottom if VFLIP is set. The scalers work after
+ * the turn, in the destination's orientation: with an odd number of
+ * quarters, the horizontal scaler reads the source's columns and the
+ * vertical one its rows.
  */
 #define MSR_ROTATION		0x300
 #define  MSR_ROT_QUARTERS	GENMASK(1, 0)
@@ -625,7 +626,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct v4l2_rect *crop, u32
 	dma_addr_t d = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	dma_addr_t sc = s + sbpl * ctx->out_fmt.height;
 	dma_addr_t dc = d + dbpl * dh;
-	struct msr_orient o = msr_orient(dw, dh, df, rotation & 1);
+	bool turned = rotation & 1;
 	unsigned long flags;
 
 	/* the crop moves the plane addresses: left and top are even */
@@ -639,8 +640,13 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct v4l2_rect *crop, u32
 	msr_w(msr, MSR_DITHER_CTRL, 0);
 	msr_w(msr, MSR_ALPHA, MSR_ALPHA_OPAQUE);
 	msr_w(msr, MSR_DMA_CFG, MSR_DMA_CFG_DEFAULT);
-	msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, crop->height, o.h, sf->vsub, o.vsub);
-	msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, crop->width, o.w, sf->hsub, o.hsub);
+	if (turned) {
+		msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, crop->width, dh, sf->hsub, df->vsub);
+		msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, crop->height, dw, sf->vsub, df->hsub);
+	} else {
+		msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, crop->height, dh, sf->vsub, df->vsub);
+		msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, crop->width, dw, sf->hsub, df->hsub);
+	}
 
 	msr_w(msr, MSR_IRQ_STATUS, MSR_IRQ_ALL);
 	msr_w(msr, MSR_IRQ_EN, MSR_IRQ_ALL);
