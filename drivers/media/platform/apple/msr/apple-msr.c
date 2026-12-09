@@ -11,8 +11,8 @@
  * surfaces and the scalers, starts a frame, and one interrupt ends it.
  *
  * This driver scales and converts between 8-bit YCbCr in two planes: NV12,
- * NV16 and NV24. The source can be cropped. It loads the filters iOS loads by
- * default, picked by the scale ratio. The block's colour space converter,
+ * NV16 and NV24. The source can be cropped. It computes each filter for the
+ * exact scale ratio and uses all 15 horizontal taps. The block's colour space converter,
  * dither, rotation and RGB formats are not used yet, so the pictures keep
  * their colorimetry.
  *
@@ -94,6 +94,7 @@
 #define  MSR_SC_FILTER		0x400
 #define MSR_TAPS_V		9
 #define MSR_TAPS_H		15
+#define MSR_FILTER_PHASES	32
 
 /* Steps: source/destination in unsigned 3.19, shifted up by one */
 #define MSR_STEP_FRAC		19
@@ -104,7 +105,7 @@
 
 #define MSR_MIN_SIZE		16
 #define MSR_MAX_SIZE		4096
-/* the filter sets iOS has go from upscaling to 4:1 */
+/* the largest downscale; the filters are made for 4:1 at most */
 #define MSR_MAX_RATIO		4
 #define MSR_PITCH_ALIGN		64
 #define MSR_TIMEOUT_MS		1000
@@ -141,6 +142,12 @@ struct msr_dev {
 	struct delayed_work watchdog;
 };
 
+/* one scaler's filter words, chroma << 16 | luma, tap-major, and their steps */
+struct msr_filter {
+	u32 step_y, step_c;
+	u32 w[MSR_TAPS_H * MSR_FILTER_PHASES];
+};
+
 struct msr_ctx {
 	struct v4l2_fh fh;
 	struct msr_dev *msr;
@@ -149,6 +156,7 @@ struct msr_ctx {
 	const struct msr_fmt *src, *dst;
 	struct v4l2_rect crop;			/* of the source */
 	u32 osequence, csequence;
+	struct msr_filter filt_v, filt_h;	/* vertical, horizontal */
 };
 
 static inline void msr_w(struct msr_dev *msr, u32 reg, u32 val)
@@ -305,17 +313,6 @@ static u32 msr_step(u32 src, u32 dst)
 	return div_u64((u64)src << MSR_STEP_FRAC, dst);
 }
 
-/* iOS's choice: the first filter set made for this ratio or a larger one */
-static unsigned int msr_filter_set(u32 step)
-{
-	unsigned int i;
-
-	for (i = 0; i < MSR_FILTER_SETS - 1; i++)
-		if (step <= msr_filter_max_ratio[i])
-			break;
-	return i;
-}
-
 /*
  * The phase of the first output sample. With centres aligned, the first
  * output pixel's centre lies (step - 1) / 2 input pixels past the first input
@@ -334,35 +331,112 @@ static u32 msr_init_phase(u32 step)
 	return (u32)init & MSR_INIT_MASK;
 }
 
-static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
-			       u32 src, u32 dst, u8 src_sub, u8 dst_sub)
+/*
+ * The filters: a sinc cut off at the destination's Nyquist frequency (the
+ * source's when upscaling), under a Kaiser window (beta 4) spanning the
+ * taps, computed for the exact ratio. Each phase is scaled to sum to 4096
+ * (4.12) and the rounding remainder goes to its largest tap, so flat areas
+ * come through unchanged. The vertical scaler has 9 taps, the horizontal one
+ * 15; phase p puts the output sample ((p + 16) % 32 - 16) / 32 of an input
+ * pixel past the centre tap.
+ */
+static s32 msr_lerp(const s16 *tab, unsigned int len, u64 pos)
 {
-	u32 step_y = msr_step(src, dst);
-	u32 step_c = msr_step(src / src_sub, dst / dst_sub);
-	const s16 *fy, *fc;
-	unsigned int pad = (taps - MSR_FILTER_TAPS) / 2;
-	unsigned int t, p;
-	u32 reg = base + MSR_SC_FILTER;
+	u32 i = pos >> 16, f = pos & 0xffff;
 
+	if (i >= len - 1)
+		return tab[len - 1];
+	return tab[i] + (((tab[i + 1] - tab[i]) * (s32)f) >> 16);
+}
+
+static void msr_filter_phase(u32 step, unsigned int taps, unsigned int p, s16 *out)
+{
+	/* sinc table positions (Q16) per 1/32 pixel of distance */
+	u64 sfac = step <= MSR_STEP_ONE ? (MSR_SINC_RES << 16) / 32 :
+		   div_u64((u64)MSR_SINC_RES << (16 + MSR_STEP_FRAC), 32 * step);
+	s32 off32 = (p + 16) % MSR_FILTER_PHASES - 16;
+	s32 c = taps / 2, v[MSR_TAPS_H];
+	s64 sum = 0;
+	unsigned int t, big = 0;
+	s32 left = 4096;
+
+	for (t = 0; t < taps; t++) {
+		u32 ax = abs(32 * ((s32)t - c) - off32);
+		s32 w = msr_lerp(msr_window, MSR_WIN_RES + 1,
+				 div_u64((u64)ax * MSR_WIN_RES << 16, 16 * taps));
+
+		v[t] = msr_lerp(msr_sinc, MSR_SINC_LEN, ax * sfac) * w;
+		sum += v[t];
+	}
+	for (t = 0; t < taps; t++) {
+		s64 x = (s64)v[t] * 4096;
+
+		out[t] = div64_s64(x + (x >= 0 ? sum / 2 : -(sum / 2)), sum);
+		left -= out[t];
+		if (abs(out[t]) > abs(out[big]))
+			big = t;
+	}
+	out[big] += left;
+}
+
+static void msr_filter_update(struct msr_filter *f, unsigned int taps,
+			      u32 step_y, u32 step_c)
+{
+	s16 y[MSR_TAPS_H], c[MSR_TAPS_H];
+	unsigned int t, p;
+
+	if (f->step_y == step_y && f->step_c == step_c)
+		return;
+	for (p = 0; p < MSR_FILTER_PHASES; p++) {
+		msr_filter_phase(step_y, taps, p, y);
+		if (step_c == step_y)
+			memcpy(c, y, sizeof(c));
+		else
+			msr_filter_phase(step_c, taps, p, c);
+		for (t = 0; t < taps; t++)
+			f->w[t * MSR_FILTER_PHASES + p] = (u16)c[t] << 16 | (u16)y[t];
+	}
+	f->step_y = step_y;
+	f->step_c = step_c;
+}
+
+static void msr_scaler_steps(u32 src, u32 dst, u8 src_sub, u8 dst_sub,
+			     u32 *step_y, u32 *step_c)
+{
+	*step_y = msr_step(src, dst);
+	*step_c = msr_step(src / src_sub, dst / dst_sub);
+}
+
+/* compute both scalers' filters for the context's sizes, if they changed */
+static void msr_filters_prepare(struct msr_ctx *ctx)
+{
+	const struct v4l2_rect *c = &ctx->crop;
+	u32 sy, sc;
+
+	if (!msr_ratio_ok(c->width, ctx->cap_fmt.width) ||
+	    !msr_ratio_ok(c->height, ctx->cap_fmt.height))
+		return;
+	msr_scaler_steps(c->height, ctx->cap_fmt.height, ctx->src->vsub, ctx->dst->vsub, &sy, &sc);
+	msr_filter_update(&ctx->filt_v, MSR_TAPS_V, sy, sc);
+	msr_scaler_steps(c->width, ctx->cap_fmt.width, ctx->src->hsub, ctx->dst->hsub, &sy, &sc);
+	msr_filter_update(&ctx->filt_h, MSR_TAPS_H, sy, sc);
+}
+
+static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 base,
+			       unsigned int taps, u32 src, u32 dst, u8 src_sub, u8 dst_sub)
+{
+	u32 step_y, step_c;
+	unsigned int i;
+
+	msr_scaler_steps(src, dst, src_sub, dst_sub, &step_y, &step_c);
 	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE) {
 		msr_w(msr, base + MSR_SC_ENABLE, 0);
 		return;
 	}
-
-	fy = msr_filters[msr_filter_set(step_y)];
-	fc = msr_filters[msr_filter_set(step_c)];
-	for (t = 0; t < taps; t++) {
-		for (p = 0; p < MSR_FILTER_PHASES; p++, reg += 4) {
-			u32 v = 0;
-
-			if (t >= pad && t < pad + MSR_FILTER_TAPS) {
-				unsigned int i = (t - pad) * MSR_FILTER_PHASES + p;
-
-				v = (u16)fc[i] << 16 | (u16)fy[i];
-			}
-			msr_w(msr, reg, v);
-		}
-	}
+	/* normally ready from the ioctls; computed here if not */
+	msr_filter_update(f, taps, step_y, step_c);
+	for (i = 0; i < taps * MSR_FILTER_PHASES; i++)
+		msr_w(msr, base + MSR_SC_FILTER + 4 * i, f->w[i]);
 	msr_w(msr, base + MSR_SC_INIT_Y, msr_init_phase(step_y));
 	msr_w(msr, base + MSR_SC_INIT_C, msr_init_phase(step_c));
 	msr_w(msr, base + MSR_SC_STEP_Y, step_y << 1);
@@ -395,8 +469,10 @@ static void msr_run_frame(struct msr_ctx *ctx, struct vb2_v4l2_buffer *src,
 	msr_w(msr, MSR_DITHER_CTRL, 0);
 	msr_w(msr, MSR_ALPHA, 0x3ff);
 	msr_w(msr, MSR_DMA_CFG, 0xe0);
-	msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, c->height, dh, sf->vsub, df->vsub);
-	msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, c->width, dw, sf->hsub, df->hsub);
+	msr_program_scaler(msr, &ctx->filt_v, MSR_SCALE_V, MSR_TAPS_V, c->height, dh,
+			   sf->vsub, df->vsub);
+	msr_program_scaler(msr, &ctx->filt_h, MSR_SCALE_H, MSR_TAPS_H, c->width, dw,
+			   sf->hsub, df->hsub);
 
 	msr_w(msr, MSR_IRQ_STATUS, MSR_IRQ_ALL);
 	msr_w(msr, MSR_IRQ_EN, MSR_IRQ_ALL);
@@ -725,6 +801,7 @@ static int msr_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		ctx->cap_fmt = f->fmt.pix_mp;
 		ctx->dst = fmt;
 	}
+	msr_filters_prepare(ctx);
 	return 0;
 }
 
@@ -755,6 +832,7 @@ static int msr_s_selection(struct file *file, void *priv, struct v4l2_selection 
 		return -EINVAL;
 	msr_adjust_crop(ctx, &s->r);
 	ctx->crop = s->r;
+	msr_filters_prepare(ctx);
 	return 0;
 }
 
