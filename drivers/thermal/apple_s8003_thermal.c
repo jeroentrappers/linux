@@ -6,8 +6,7 @@
  * s8000"): AppleT700XTempSensor_start at 0xfffffff005f1a424 and
  * AppleT700XTempSensor_readQ6 at 0xfffffff005f1b938 in the J71t 20H350
  * kernelcache. The hardware converts with the calibration the boot chain
- * programs; this driver never writes the trim parameters, CTL1/CTL2, the
- * alarm registers or the SoCHOT thresholds.
+ * programs; this driver never writes the trim parameters or CTL1/CTL2.
  *
  * Each sensor accumulates samples between a "start" (CTL0 set, bit 3) and a
  * "freeze" (CTL0 clear, bit 3). A read freezes the accumulator, reads the
@@ -15,14 +14,22 @@
  * and the sample count, and starts the next interval, as iOS's timer
  * callback does.
  *
+ * Each sensor also compares its reading with four alarm thresholds, in
+ * whole degrees Celsius. Status bits 8-11 show "at or above alarm N" live;
+ * while CTL0 bit 24 is set, reaching alarm 0 latches status bit 24 (write
+ * one to clear) and raises the sensor's interrupt. iOS's setAlarm
+ * (0xfffffff005c7e710) and its interrupt handler (0xfffffff005c83624) use
+ * alarm 0 to wake the die-temperature loop; here it is the thermal zone's
+ * upper trip, so a zone reacts at once instead of at its next poll.
+ *
  * Two SoCHOT blocks back the sensors up in hardware: sochot0 in the PMGR
  * ("PMGR sochot", its own page) and sochot1 in the CPU complex ("ACC
  * sochot", in the TCC page). iOS's AppleSocHot (AppleSocHot::start at
  * 0xfffffff005c87c44, its interrupt handler at 0xfffffff005c88cdc in the
  * N71m 15.8.8 kernelcache) programs their trip temperatures and assert
  * counts and panics when sochot0 interrupts. This driver only reads them:
- * the SoCHOT and alarm registers are shown in debugfs, and the sochot0
- * interrupt is logged and, if asked for, starts an emergency shutdown.
+ * the SoCHOT registers are shown in debugfs, and the sochot0 interrupt is
+ * logged and, if asked for, starts an emergency shutdown.
  */
 
 #include <linux/bits.h>
@@ -30,6 +37,9 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/limits.h>
+#include <linux/math.h>
+#include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -44,6 +54,10 @@
 #define S8003_CTL0_ACCUMULATE	BIT(3)
 #define S8003_BK_VALID		BIT(31)
 #define S8003_COUNT_OVERFLOW	BIT(31)
+#define S8003_CTL0_ALARM0_IRQ	BIT(24)
+#define S8003_STATUS_ALARM0	BIT(24)
+#define S8003_ALARM_OFF		127
+#define S8003_ALARM_MAX		126
 /* Shorter intervals may not have accumulated a sample yet. */
 #define S8003_MIN_INTERVAL_MS	100
 
@@ -58,6 +72,10 @@ static bool sochot_shutdown;
 module_param(sochot_shutdown, bool, 0644);
 MODULE_PARM_DESC(sochot_shutdown,
 		 "Start an emergency shutdown when the PMGR SoCHOT interrupts");
+
+static const char * const s8003_names[] = {
+	"soc0", "soc1", "soc2", "tcc0", "tcc1", "tcc2",
+};
 
 /**
  * struct s8003_sensor_desc - one sensor channel
@@ -95,7 +113,7 @@ static const struct s8003_sensor_desc s8003_sensors[] = {
  * @status: status; bits 24 and 25 latch alarm 0 and 1 (write one to clear)
  * @alarm: alarm thresholds, whole degrees Celsius (127 disables)
  *
- * The offsets are the ADT sensor-offset-* values. Only read.
+ * The offsets are the ADT sensor-offset-* values.
  */
 struct s8003_alarm_desc {
 	enum s8003_page page;
@@ -143,6 +161,9 @@ struct s8003_thermal;
 struct s8003_sensor {
 	struct s8003_thermal *priv;
 	const struct s8003_sensor_desc *desc;
+	const struct s8003_alarm_desc *alarm;
+	struct thermal_zone_device *tz;
+	int irq;		/* alarm interrupt, 0 if none */
 	struct mutex lock;	/* serializes freeze, read and restart */
 	unsigned long sampled;	/* jiffies of the last valid sample */
 	int temp;		/* millidegrees Celsius */
@@ -205,9 +226,110 @@ static int s8003_get_temp(struct thermal_zone_device *tz, int *temp)
 	return ret;
 }
 
+/*
+ * Alarm 0 follows the upper trip. There is no lower one: cooling down is
+ * left to the zone's polling. The interrupt is disabled when it fires and
+ * enabled again here only, when the thermal core moves the trips, so a
+ * reading that hovers at the threshold cannot storm.
+ */
+static int s8003_set_trips(struct thermal_zone_device *tz, int low, int high)
+{
+	struct s8003_sensor *s = thermal_zone_device_priv(tz);
+	void __iomem *base = s->priv->page[s->desc->page];
+	u32 alarm = S8003_ALARM_OFF;
+
+	if (!s->irq)
+		return 0;
+
+	writel(S8003_CTL0_ALARM0_IRQ, base + s->desc->ctl_clear);
+	if (high != INT_MAX)
+		alarm = clamp(DIV_ROUND_UP(high, 1000), 1, S8003_ALARM_MAX);
+	writel(alarm, base + s->alarm->alarm[0]);
+	writel(S8003_STATUS_ALARM0, base + s->alarm->status);
+	if (alarm != S8003_ALARM_OFF)
+		writel(S8003_CTL0_ALARM0_IRQ, base + s->desc->ctl_set);
+
+	return 0;
+}
+
 static const struct thermal_zone_device_ops s8003_thermal_ops = {
 	.get_temp = s8003_get_temp,
+	.set_trips = s8003_set_trips,
 };
+
+static irqreturn_t s8003_alarm_irq(int irq, void *data)
+{
+	struct s8003_sensor *s = data;
+	void __iomem *base = s->priv->page[s->desc->page];
+
+	if (!(readl(base + s->alarm->status) & S8003_STATUS_ALARM0))
+		return IRQ_NONE;
+
+	writel(S8003_CTL0_ALARM0_IRQ, base + s->desc->ctl_clear);
+	writel(S8003_STATUS_ALARM0, base + s->alarm->status);
+
+	return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t s8003_alarm_thread(int irq, void *data)
+{
+	struct s8003_sensor *s = data;
+	struct thermal_zone_device *tz = READ_ONCE(s->tz);
+
+	if (tz)
+		thermal_zone_device_update(tz, THERMAL_TRIP_VIOLATED);
+
+	return IRQ_HANDLED;
+}
+
+static void s8003_alarm_off(struct s8003_sensor *s)
+{
+	void __iomem *base = s->priv->page[s->desc->page];
+
+	writel(S8003_CTL0_ALARM0_IRQ, base + s->desc->ctl_clear);
+	writel(S8003_ALARM_OFF, base + s->alarm->alarm[0]);
+	writel(S8003_STATUS_ALARM0, base + s->alarm->status);
+}
+
+static void s8003_alarm_remove(void *data)
+{
+	struct s8003_sensor *s = data;
+
+	s8003_alarm_off(s);
+	if (s->irq)
+		synchronize_irq(s->irq);
+	WRITE_ONCE(s->tz, NULL);
+}
+
+static int s8003_alarm_init(struct platform_device *pdev, struct s8003_sensor *s,
+			    unsigned int i)
+{
+	struct device *dev = &pdev->dev;
+	const char *name;
+	int irq, ret;
+
+	s->alarm = &s8003_alarms[i];
+	s8003_alarm_off(s);
+
+	irq = platform_get_irq_byname_optional(pdev, s8003_names[i]);
+	if (irq == -ENXIO)
+		return 0;
+	if (irq < 0)
+		return irq;
+
+	name = devm_kasprintf(dev, GFP_KERNEL, "s8003-%s", s8003_names[i]);
+	if (!name)
+		return -ENOMEM;
+
+	ret = devm_request_threaded_irq(dev, irq, s8003_alarm_irq,
+					s8003_alarm_thread, IRQF_ONESHOT, name, s);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to request the %s alarm IRQ\n",
+				     s8003_names[i]);
+	s->irq = irq;
+
+	return 0;
+}
 
 static void s8003_show_sochot(struct seq_file *m, struct s8003_thermal *priv,
 			      const struct s8003_sochot_desc *d)
@@ -234,9 +356,6 @@ static void s8003_show_sochot(struct seq_file *m, struct s8003_thermal *priv,
 
 static int s8003_regs_show(struct seq_file *m, void *data)
 {
-	static const char * const names[] = {
-		"soc0", "soc1", "soc2", "tcc0", "tcc1", "tcc2",
-	};
 	struct s8003_thermal *priv = m->private;
 	unsigned int i, j;
 
@@ -244,7 +363,7 @@ static int s8003_regs_show(struct seq_file *m, void *data)
 		const struct s8003_alarm_desc *d = &s8003_alarms[i];
 		void __iomem *base = priv->page[d->page];
 
-		seq_printf(m, "%s: ctl0 %08x status %08x alarm", names[i],
+		seq_printf(m, "%s: ctl0 %08x status %08x alarm", s8003_names[i],
 			   readl(base + d->ctl), readl(base + d->status));
 		for (j = 0; j < ARRAY_SIZE(d->alarm); j++)
 			seq_printf(m, " %u", readl(base + d->alarm[j]));
@@ -359,6 +478,10 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 		writel(S8003_CTL0_ENABLE | S8003_CTL0_ACCUMULATE,
 		       priv->page[d->page] + d->ctl_set);
 
+		ret = s8003_alarm_init(pdev, s, i);
+		if (ret)
+			return ret;
+
 		tz = devm_thermal_of_zone_register(dev, i, s, &s8003_thermal_ops);
 		if (IS_ERR(tz)) {
 			if (PTR_ERR(tz) == -ENODEV)
@@ -366,6 +489,10 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(tz),
 					     "failed to register sensor %u\n", i);
 		}
+		WRITE_ONCE(s->tz, tz);
+		ret = devm_add_action_or_reset(dev, s8003_alarm_remove, s);
+		if (ret)
+			return ret;
 
 		ret = devm_thermal_add_hwmon_sysfs(dev, tz);
 		if (ret)
