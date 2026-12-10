@@ -527,7 +527,16 @@ static void ajpeg_colorimetry(struct v4l2_pix_format_mplane *pix)
 	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
 }
 
-static void ajpeg_fill_raw(struct v4l2_pix_format_mplane *pix, const struct ajpeg_fmt *f)
+/*
+ * @margin: 16 rows and a page more than the picture, for a picture the core
+ * writes (a decoder's), as this driver always had it. An encoder's picture
+ * is the picture's size, so that one from another device (the camera, the
+ * scaler), sized for the picture alone, can be imported: the core reads it
+ * up to R_IN_END, and imported pictures of exactly their size caused no
+ * DART fault on the A9 (4032x3024, 1920x1440, 1920x1080, 1280x720).
+ */
+static void ajpeg_fill_raw(struct v4l2_pix_format_mplane *pix, const struct ajpeg_fmt *f,
+			   bool margin)
 {
 	u32 w = clamp_t(u32, pix->width, 16, 16384), h = clamp_t(u32, pix->height, 16, 16384);
 	u32 p0w, p1w, p1h, bpl, size;
@@ -544,8 +553,8 @@ static void ajpeg_fill_raw(struct v4l2_pix_format_mplane *pix, const struct ajpe
 	pix->field = V4L2_FIELD_NONE;
 	pix->num_planes = 1;
 	pix->plane_fmt[0].bytesperline = bpl;
-	/* a margin of 16 rows and a page: the core reads past the end */
-	pix->plane_fmt[0].sizeimage = PAGE_ALIGN(size + 16 * ajpeg_stride1(f, bpl)) + PAGE_SIZE;
+	pix->plane_fmt[0].sizeimage = margin ?
+		PAGE_ALIGN(size + 16 * ajpeg_stride1(f, bpl)) + PAGE_SIZE : size;
 	ajpeg_colorimetry(pix);
 }
 
@@ -857,7 +866,7 @@ static void ajpeg_follow_jpeg(struct ajpeg_ctx *ctx, struct ajpeg_buf *jb)
 		ctx->raw = &ajpeg_raw_fmts[0];
 	ctx->cap_fmt.width = jb->width;
 	ctx->cap_fmt.height = jb->height;
-	ajpeg_fill_raw(&ctx->cap_fmt, ctx->raw);
+	ajpeg_fill_raw(&ctx->cap_fmt, ctx->raw, true);
 }
 
 /*
@@ -1045,7 +1054,7 @@ static int ajpeg_buf_prepare(struct vb2_buffer *vb)
 	struct v4l2_pix_format_mplane *pix = out ? &ctx->out_fmt : &ctx->cap_fmt;
 	struct v4l2_jpeg_header hdr = {};
 
-	/* imported buffers may lack this driver's margin, not the picture */
+	/* an imported buffer may lack a decoder's margin, not the picture */
 	if (pix->pixelformat != V4L2_PIX_FMT_JPEG &&
 	    vb2_plane_size(vb, 0) < ajpeg_raw_size(pix, ctx->raw))
 		return -EINVAL;
@@ -1255,7 +1264,7 @@ static void ajpeg_try(struct ajpeg_ctx *ctx, struct v4l2_format *f)
 		/* a decoder's: one its JPEGs decode to */
 		if (!fmt || (!ctx->enc && !ajpeg_dec_ok(ctx->codec, fmt)))
 			fmt = &ajpeg_raw_fmts[0];
-		ajpeg_fill_raw(pix, fmt);
+		ajpeg_fill_raw(pix, fmt, !ctx->enc);
 	}
 }
 
@@ -1291,7 +1300,7 @@ static int ajpeg_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		} else if (!vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx))) {
 			ctx->cap_fmt.width = ctx->out_fmt.width;
 			ctx->cap_fmt.height = ctx->out_fmt.height;
-			ajpeg_fill_raw(&ctx->cap_fmt, ctx->raw);
+			ajpeg_fill_raw(&ctx->cap_fmt, ctx->raw, true);
 		}
 	} else {
 		ctx->cap_fmt = f->fmt.pix_mp;
@@ -1441,11 +1450,11 @@ static int ajpeg_open(struct file *file)
 	ctx->out_fmt.height = 480;
 	if (ctx->enc) {
 		ctx->out_fmt.pixelformat = V4L2_PIX_FMT_NV12;
-		ajpeg_fill_raw(&ctx->out_fmt, ctx->raw);
+		ajpeg_fill_raw(&ctx->out_fmt, ctx->raw, false);
 		ajpeg_fill_jpeg(&ctx->cap_fmt, 640, 480, 0);
 	} else {
 		ajpeg_fill_jpeg(&ctx->out_fmt, 640, 480, 0);
-		ajpeg_fill_raw(&ctx->cap_fmt, ctx->raw);
+		ajpeg_fill_raw(&ctx->cap_fmt, ctx->raw, true);
 	}
 	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(j->m2m, ctx, ajpeg_queue_init);
 	if (IS_ERR(ctx->fh.m2m_ctx)) {
