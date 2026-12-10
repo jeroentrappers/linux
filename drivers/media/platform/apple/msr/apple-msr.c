@@ -166,6 +166,24 @@
 #define MSR_BORDER_ORIGIN_Y	0x3038
 #define MSR_BORDER_ORIGIN_C	0x303c
 
+/* the histogram of the destination, from its window in the picture */
+#define MSR_HIST_CTRL		0x3000
+#define  MSR_HIST_FIXED		1		/* 64 equal bins */
+#define  MSR_HIST_EDGES		3		/* 9 bins between 8 edges */
+#define MSR_HIST_OFFSET_Y	0x3004
+#define MSR_HIST_OFFSET_C	0x3008
+#define  MSR_HIST_OFF_Y		GENMASK(13, 0)
+#define  MSR_HIST_OFF_X		GENMASK(29, 16)
+#define MSR_HIST_SIZE_Y		0x300c
+#define MSR_HIST_SIZE_C		0x3010
+#define  MSR_HIST_SIZE_H	GENMASK(14, 0)
+#define  MSR_HIST_SIZE_W	GENMASK(30, 16)
+#define MSR_HIST_EDGE(i)	(0x3014 + 4 * (i))	/* the largest 10-bit value in bin i */
+#define MSR_HIST_BINS(c)	(0x3100 + 0x100 * (c))
+#define MSR_HIST_NBINS		64
+#define MSR_HIST_NEDGES		8
+#define MSR_HIST_CHANNELS	3
+
 /*
  * The vertical scaler at 0x1000, the horizontal one at 0x2000. Each scales
  * luma and chroma with steps and initial phases of their own. Steps are the
@@ -222,6 +240,7 @@ enum msr_kind {
  * @planes: 2 with a plane of interleaved chroma after the luma one, else 1
  * @hsub: horizontal chroma subsampling, 1 without chroma
  * @vsub: vertical chroma subsampling, 1 without chroma
+ * @ten: 10 bits per sample
  */
 struct msr_fmt {
 	u32 fourcc;
@@ -229,23 +248,25 @@ struct msr_fmt {
 	u32 swizzle;
 	enum msr_kind kind;
 	u8 cpp, planes, hsub, vsub;
+	bool ten;
 };
 
 #define MSR_YUV_FMT(f, c, b, p, h, v) \
-	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .kind = MSR_YUV, .cpp = b, \
-	  .planes = p, .hsub = h, .vsub = v }
+	.fourcc = V4L2_PIX_FMT_##f, .code = c, .kind = MSR_YUV, .cpp = b, \
+	.planes = p, .hsub = h, .vsub = v
 #define MSR_RGB_FMT(f, c, s, b) \
 	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .swizzle = s, .kind = MSR_RGB, .cpp = b, \
 	  .planes = 1, .hsub = 1, .vsub = 1 }
 
 /* The codes are the A9's; each format works on either side */
 static const struct msr_fmt msr_formats[] = {
-	MSR_YUV_FMT(NV12, 0x10, 1, 2, 2, 2),
-	MSR_YUV_FMT(NV16, 0x11, 1, 2, 2, 1),
-	MSR_YUV_FMT(NV24, 0x12, 1, 2, 1, 1),
-	MSR_YUV_FMT(YUYV, 0x08, 2, 1, 2, 1),
-	MSR_YUV_FMT(P010, 0x14, 2, 2, 2, 2),	/* 10 bits at the top of 16 */
-	MSR_YUV_FMT(Y210, 0x0c, 4, 1, 2, 1),
+	{ MSR_YUV_FMT(NV12, 0x10, 1, 2, 2, 2) },
+	{ MSR_YUV_FMT(NV16, 0x11, 1, 2, 2, 1) },
+	{ MSR_YUV_FMT(NV24, 0x12, 1, 2, 1, 1) },
+	{ MSR_YUV_FMT(YUYV, 0x08, 2, 1, 2, 1) },
+	/* 10 bits at the top of 16 */
+	{ MSR_YUV_FMT(P010, 0x14, 2, 2, 2, 2), .ten = true },
+	{ MSR_YUV_FMT(Y210, 0x0c, 4, 1, 2, 1), .ten = true },
 	{ .fourcc = V4L2_PIX_FMT_GREY, .code = 0x0a, .kind = MSR_GREY, .cpp = 1,
 	  .planes = 1, .hsub = 1, .vsub = 1 },
 	/* memory B, G, R, A is 0x03020100 */
@@ -319,9 +340,12 @@ static const s32 msr_rgb_from_ycc[3][9] = {
 
 /*
  * What a side's samples are, for the converter: RGB, or an encoding (0
- * BT.601, 1 BT.709, 2 BT.2020) and a range. Limited range is taken as
- * Y' = 16/255 + 219/255 Y and C' = 128/255 + 224/255 C, full range as
- * C' = 128/255 + C.
+ * BT.601, 1 BT.709, 2 BT.2020) and a range. The block widens 8-bit samples
+ * to 10 bits (x << 2 | x >> 6), so a sample's value is its code over 255 or
+ * 1023. Limited range is taken as Y' = 16/255 + 219/255 Y and
+ * C' = 128/255 + 224/255 C with 8 bits, Y' = 64/1023 + 876/1023 Y and
+ * C' = 512/1023 + 896/1023 C with 10; full range as C' = 128/255 + C, or
+ * 512/1023 + C.
  */
 #define MSR_CSC_RGB		0
 #define MSR_CSC_YUV(enc, full)	(1 + 2 * (enc) + (full))
@@ -337,10 +361,12 @@ static const s32 msr_rgb_from_ycc[3][9] = {
  * @hue: chroma rotation, in degrees
  * @colorfx: the V4L2_CID_COLORFX effect
  * @cbcr: the V4L2_CID_COLORFX_CBCR chroma, Cb << 8 | Cr
+ * @sharpness: the scalers' sharpening, in 1/50, or blur below 0, in 1/100
  */
 struct msr_fx {
 	s32 brightness, contrast, saturation, hue;
 	u32 colorfx, cbcr;
+	s32 sharpness;
 };
 
 #define MSR_FX_DEFAULT ((struct msr_fx){ .contrast = 128, .saturation = 128, .cbcr = 0x8080 })
@@ -404,6 +430,7 @@ struct msr_pass {
  * @npass: their number
  * @ipass: the one the block is running
  * @border: the border register's value for the frame's passes
+ * @hist: the histogram control register's value for the frame's picture
  * @watchdog: ends a frame that does not interrupt
  */
 struct msr_dev {
@@ -420,7 +447,7 @@ struct msr_dev {
 	struct v4l2_rect crop;
 	struct msr_pass pass[MSR_MAX_PASSES];
 	unsigned int npass, ipass;
-	u32 border;
+	u32 border, hist;
 	struct delayed_work watchdog;
 };
 
@@ -428,10 +455,13 @@ struct msr_dev {
  * struct msr_filter - a scaler's filter registers, as computed for its steps
  * @step_y: the luma step they are for, 0 before the first frame
  * @step_c: the chroma step
+ * @sharp_y: the luma sharpness they are for
+ * @sharp_c: the chroma sharpness
  * @words: register i * 32 + p, tap i of phase p: chroma << 16 | luma
  */
 struct msr_filter {
 	u32 step_y, step_c;
+	s32 sharp_y, sharp_c;
 	u32 words[MSR_TAPS_H * MSR_FILTER_PHASES];
 };
 
@@ -450,6 +480,11 @@ struct msr_filter {
  * @compose: where the picture goes in the destination, under &msr_dev.hw_lock
  * @fill: fill the destination outside @compose, under &msr_dev.hw_lock
  * @bg: the fill colour, 0x00BBGGRR, under &msr_dev.hw_lock
+ * @hist_mode: the V4L2_CID_APPLE_MSR_HISTOGRAM_MODE value, under
+ *	&msr_dev.hw_lock
+ * @hist_edges: the bin edges for 9 bins, under &msr_dev.hw_lock
+ * @hist_win: the histogram's window in the picture, under &msr_dev.hw_lock
+ * @hist: the last frame's histogram, under &msr_dev.hw_lock
  * @turned: the destination is turned by 90 or 270 degrees
  * @filter: the vertical and the horizontal scaler's filters, kept from frame
  *	to frame (a reset clears the block's copy); only the jobs use them
@@ -472,6 +507,10 @@ struct msr_ctx {
 	struct v4l2_rect compose;
 	bool fill;
 	u32 bg;
+	u32 hist_mode;
+	u16 hist_edges[MSR_HIST_NEDGES];
+	struct v4l2_rect hist_win;
+	u32 hist[MSR_HIST_CHANNELS * MSR_HIST_NBINS];
 	bool turned;
 	struct msr_filter filter[2];
 	struct v4l2_ctrl_handler hdl;
@@ -487,11 +526,14 @@ struct msr_ctx {
  * @dvsub: the vertical one
  * @from: what the converter takes, MSR_CSC_RGB or MSR_CSC_YUV()
  * @to: what it delivers
+ * @from10: the source has 10 bits per sample
+ * @to10: the destination has
  * @csc: the converter runs: @from and @to differ, or an effect is on
  */
 struct msr_pipe {
 	u8 shsub, svsub, dhsub, dvsub;
 	u8 from, to;
+	bool from10, to10;
 	bool csc;
 };
 
@@ -580,6 +622,7 @@ static struct msr_pipe msr_pipe(const struct msr_fmt *sf, const struct v4l2_pix_
 	struct msr_pipe p = {
 		.shsub = sf->hsub, .svsub = sf->vsub,
 		.from = msr_csc_kind(sf, spix), .to = msr_csc_kind(df, dpix),
+		.from10 = sf->ten, .to10 = df->ten,
 	};
 
 	p.csc = sf->kind != MSR_GREY && (p.from != p.to || msr_fx_on(fx));
@@ -849,6 +892,33 @@ static void msr_filter_phase(u32 step, unsigned int taps, unsigned int p, s16 *o
 	out[big] += left;
 }
 
+/*
+ * One phase with the sharpness: unsharp masking, c + k (c - g), where g is
+ * the filter for half the bandwidth. Positive @sharp gives k = sharp / 50,
+ * up to 2; negative blurs, k = sharp / 100, down to g alone. Flat areas still
+ * come through unchanged; the overshoot at edges clamps at black.
+ */
+static void msr_filter_taps(u32 step, unsigned int taps, unsigned int p, s32 sharp, s16 *out)
+{
+	s16 g[MSR_TAPS_H];
+	s32 k, left = MSR_COEF_ONE;
+	unsigned int t, big = 0;
+
+	msr_filter_phase(step, taps, p, out);
+	if (!sharp)
+		return;
+	msr_filter_phase(2 * max_t(u32, step, MSR_STEP_ONE), taps, p, g);
+	/* k in 1/100 */
+	k = sharp > 0 ? 2 * sharp : sharp;
+	for (t = 0; t < taps; t++) {
+		out[t] += DIV_ROUND_CLOSEST(k * (out[t] - g[t]), 100);
+		left -= out[t];
+		if (abs(out[t]) > abs(out[big]))
+			big = t;
+	}
+	out[big] += left;
+}
+
 /* ---- the block ---- */
 
 static void msr_reset(struct msr_dev *msr)
@@ -925,17 +995,27 @@ static struct msr_affine msr_affine_matrix(const s32 *m)
 	return a;
 }
 
-/* A side's samples to full-range YCbCr with centred chroma (@to false), or back */
-static struct msr_affine msr_affine_range(u8 kind, bool to)
+/* The offsets of limited-range luma and of chroma, in 1/255 or 1/1023 */
+static s32 msr_ycc_offset(bool chroma, bool ten)
+{
+	return ten ? MSR_Q_FRAC(chroma ? 512 : 64, 1023) : MSR_Q_FRAC(chroma ? 128 : 16, 255);
+}
+
+/*
+ * A side's samples to full-range YCbCr with centred chroma (@to false), or
+ * back; @ten for 10 bits per sample
+ */
+static struct msr_affine msr_affine_range(u8 kind, bool ten, bool to)
 {
 	bool full = MSR_CSC_FULL(kind);
-	s32 ys = full ? MSR_Q_ONE : MSR_Q_FRAC(255, 219);
-	s32 cs = full ? MSR_Q_ONE : MSR_Q_FRAC(255, 224);
-	s32 yo = full ? 0 : MSR_Q_FRAC(16, 255), co = MSR_Q_FRAC(128, 255);
+	s32 max = ten ? 1023 : 255, sh = ten ? 2 : 0;
+	s32 ys = full ? MSR_Q_ONE : MSR_Q_FRAC(max, 219 << sh);
+	s32 cs = full ? MSR_Q_ONE : MSR_Q_FRAC(max, 224 << sh);
+	s32 yo = full ? 0 : msr_ycc_offset(false, ten), co = msr_ycc_offset(true, ten);
 
 	if (to) {
-		ys = full ? MSR_Q_ONE : MSR_Q_FRAC(219, 255);
-		cs = full ? MSR_Q_ONE : MSR_Q_FRAC(224, 255);
+		ys = full ? MSR_Q_ONE : MSR_Q_FRAC(219 << sh, max);
+		cs = full ? MSR_Q_ONE : MSR_Q_FRAC(224 << sh, max);
 		return (struct msr_affine){ { ys, 0, 0, 0, cs, 0, 0, 0, cs }, { yo, co, co } };
 	}
 	return (struct msr_affine){
@@ -1000,7 +1080,7 @@ static void msr_program_csc(struct msr_dev *msr, const struct msr_pipe *p,
 	if (p->from == MSR_CSC_RGB)
 		a = msr_affine_matrix(msr_ycc_from_rgb[ref]);
 	else
-		a = msr_affine_range(p->from, false);
+		a = msr_affine_range(p->from, p->from10, false);
 	b = msr_affine_fx(fx);
 	msr_affine_mul(&a, &b, &a);
 	if (p->to == MSR_CSC_RGB) {
@@ -1013,12 +1093,12 @@ static void msr_program_csc(struct msr_dev *msr, const struct msr_pipe *p,
 			b = msr_affine_matrix(msr_ycc_from_rgb[MSR_CSC_ENC(p->to)]);
 			msr_affine_mul(&a, &b, &a);
 		}
-		b = msr_affine_range(p->to, true);
+		b = msr_affine_range(p->to, p->to10, true);
 		msr_affine_mul(&a, &b, &a);
 	}
 	if (p->from != MSR_CSC_RGB) {
-		pre[0] = MSR_CSC_FULL(p->from) ? 0 : -MSR_Q_FRAC(16, 255);
-		pre[1] = -MSR_Q_FRAC(128, 255);
+		pre[0] = MSR_CSC_FULL(p->from) ? 0 : -msr_ycc_offset(false, p->from10);
+		pre[1] = -msr_ycc_offset(true, p->from10);
 		pre[2] = pre[1];
 	}
 	for (i = 0; i < 3; i++) {
@@ -1059,20 +1139,25 @@ static u32 msr_init_phase(u32 step)
 	return FIELD_PREP(MSR_SC_INIT, (u32)init & FIELD_MAX(MSR_SC_INIT));
 }
 
-/* A scaler's filters for its steps, computed again only when they change */
-static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step_y, u32 step_c)
+/*
+ * A scaler's filters for its steps and sharpness, computed again only when
+ * they change
+ */
+static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step_y, u32 step_c,
+			       s32 sharp_y, s32 sharp_c)
 {
 	s16 y[MSR_TAPS_H], c[MSR_TAPS_H];
 	unsigned int t, p;
 
-	if (f->step_y == step_y && f->step_c == step_c)
+	if (f->step_y == step_y && f->step_c == step_c && f->sharp_y == sharp_y &&
+	    f->sharp_c == sharp_c)
 		return;
 	for (p = 0; p < MSR_FILTER_PHASES; p++) {
-		msr_filter_phase(step_y, taps, p, y);
-		if (step_c == step_y)
+		msr_filter_taps(step_y, taps, p, sharp_y, y);
+		if (step_c == step_y && sharp_c == sharp_y)
 			memcpy(c, y, sizeof(c));
 		else
-			msr_filter_phase(step_c, taps, p, c);
+			msr_filter_taps(step_c, taps, p, sharp_c, c);
 		for (t = 0; t < taps; t++)
 			f->words[t * MSR_FILTER_PHASES + p] =
 				FIELD_PREP(MSR_SC_COEF_C, (u16)c[t]) |
@@ -1080,21 +1165,27 @@ static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step
 	}
 	f->step_y = step_y;
 	f->step_c = step_c;
+	f->sharp_y = sharp_y;
+	f->sharp_c = sharp_c;
 }
 
 static bool msr_skip_filters;	/* experiment: leave the filter registers alone */
 
-/* One scaler: the filters for its luma and chroma steps, the steps and phases */
+/*
+ * One scaler: the filters for its luma and chroma steps and the sharpness,
+ * the steps and phases. Sharpening needs it on, as does the fill (@on).
+ */
 static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 base,
-			       unsigned int taps, u32 src, u32 dst, u8 ssub, u8 dsub, bool on)
+			       unsigned int taps, u32 src, u32 dst, u8 ssub, u8 dsub,
+			       s32 sharp_y, s32 sharp_c, bool on)
 {
 	u32 step_y = msr_step(src, dst), step_c = msr_step(src / ssub, dst / dsub);
 
-	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE && !on) {
+	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE && !sharp_y && !sharp_c && !on) {
 		msr_w(msr, base + MSR_SC_ENABLE, 0);
 		return;
 	}
-	msr_compute_filter(f, taps, step_y, step_c);
+	msr_compute_filter(f, taps, step_y, step_c, sharp_y, sharp_c);
 	if (!msr_skip_filters)
 		__iowrite32_copy(msr->regs + base + MSR_SC_FILTER, f->words, taps * MSR_FILTER_PHASES);
 	msr_w(msr, base + MSR_SC_INIT_Y, msr_init_phase(step_y));
@@ -1122,7 +1213,7 @@ static u32 msr_border_color(const struct msr_fmt *df, const struct v4l2_pix_form
 		memcpy(c, rgb, sizeof(c));
 	} else {
 		struct msr_affine a = msr_affine_matrix(msr_ycc_from_rgb[MSR_CSC_ENC(kind)]);
-		struct msr_affine r = msr_affine_range(kind, true);
+		struct msr_affine r = msr_affine_range(kind, df->ten, true);
 
 		msr_affine_mul(&a, &r, &a);
 		for (i = 0; i < 3; i++) {
@@ -1133,8 +1224,15 @@ static u32 msr_border_color(const struct msr_fmt *df, const struct v4l2_pix_form
 			c[i] = DIV_S64_ROUND_CLOSEST(v, MSR_Q_ONE);
 		}
 	}
-	/* 8 bits, as the colour comes, widened as the block widens samples */
+	/*
+	 * 10 bits for a 10-bit destination, else 8, as the colour comes, widened
+	 * as the block widens samples
+	 */
 	for (i = 0; i < 3; i++) {
+		if (df->ten) {
+			c[i] = clamp(DIV_ROUND_CLOSEST(c[i] * 1023, MSR_Q_ONE), 0, 1023);
+			continue;
+		}
 		c[i] = clamp(DIV_ROUND_CLOSEST(c[i] * 255, MSR_Q_ONE), 0, 255);
 		c[i] = c[i] << 2 | c[i] >> 6;
 	}
@@ -1188,6 +1286,55 @@ static void msr_program_pass(struct msr_dev *msr, const struct msr_fmt *df,
 	msr_w(msr, MSR_BORDER_ORIGIN_C,
 	      FIELD_PREP(MSR_PL_SIZE_W, ps->bw / df->hsub) |
 	      FIELD_PREP(MSR_PL_SIZE_H, ps->bh / df->vsub));
+	/* the picture is the last pass; its histogram is the frame's */
+	msr_w(msr, MSR_HIST_CTRL, ps == &msr->pass[msr->npass - 1] ? msr->hist : 0);
+}
+
+/*
+ * The histogram's window, in the picture's top-left corner's coordinates:
+ * the part of @win inside the picture. The window registers count from the
+ * picture pass's window, which starts there.
+ */
+static void msr_program_hist(struct msr_dev *msr, const struct msr_fmt *df,
+			     const struct v4l2_rect *compose, const struct v4l2_rect *win,
+			     const u16 *edges)
+{
+	u32 l = clamp_t(s32, win->left, 0, compose->width);
+	u32 t = clamp_t(s32, win->top, 0, compose->height);
+	u32 r = clamp_t(s64, (s64)win->left + win->width, l, compose->width);
+	u32 b = clamp_t(s64, (s64)win->top + win->height, t, compose->height);
+	unsigned int i;
+
+	if (!msr->hist)
+		return;
+	if (r - l < df->hsub || b - t < df->vsub) {
+		msr->hist = 0;
+		return;
+	}
+	msr_w(msr, MSR_HIST_OFFSET_Y,
+	      FIELD_PREP(MSR_HIST_OFF_X, l) | FIELD_PREP(MSR_HIST_OFF_Y, t));
+	msr_w(msr, MSR_HIST_OFFSET_C, FIELD_PREP(MSR_HIST_OFF_X, l / df->hsub) |
+	      FIELD_PREP(MSR_HIST_OFF_Y, t / df->vsub));
+	msr_w(msr, MSR_HIST_SIZE_Y, FIELD_PREP(MSR_HIST_SIZE_W, r - l) |
+	      FIELD_PREP(MSR_HIST_SIZE_H, b - t));
+	msr_w(msr, MSR_HIST_SIZE_C, FIELD_PREP(MSR_HIST_SIZE_W, (r - l) / df->hsub) |
+	      FIELD_PREP(MSR_HIST_SIZE_H, (b - t) / df->vsub));
+	for (i = 0; i < MSR_HIST_NEDGES; i++)
+		msr_w(msr, MSR_HIST_EDGE(i), edges[i]);
+}
+
+/* The bins of a finished frame, before the reset clears them */
+static void msr_read_hist(struct msr_dev *msr, struct msr_ctx *ctx)
+{
+	unsigned int n = msr->hist == MSR_HIST_FIXED ? MSR_HIST_NBINS : MSR_HIST_NEDGES + 1;
+	unsigned int c;
+
+	for (c = 0; c < MSR_HIST_CHANNELS; c++) {
+		u32 *bins = &ctx->hist[c * MSR_HIST_NBINS];
+
+		__ioread32_copy(bins, msr->regs + MSR_HIST_BINS(c), n);
+		memset(bins + n, 0, (MSR_HIST_NBINS - n) * sizeof(*bins));
+	}
 }
 
 /*
@@ -1362,6 +1509,7 @@ static void msr_apply_overrides(struct msr_dev *msr)
 static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 			  const struct v4l2_rect *crop, const struct v4l2_rect *compose,
 			  u32 rotation, u32 alpha, const struct msr_fx *fx,
+			  const struct v4l2_rect *hist_win, const u16 *hist_edges,
 			  struct vb2_v4l2_buffer *src, struct vb2_v4l2_buffer *dst)
 {
 	struct msr_dev *msr = ctx->msr;
@@ -1375,6 +1523,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	dma_addr_t dc = d + dbpl * ctx->cap_fmt.height;
 	bool turned = rotation & 1;
 	unsigned long flags;
+	s32 sharp_c;
 
 	u32 down = 0;
 
@@ -1394,17 +1543,20 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr_w(msr, MSR_DITHER_CTRL, 0);
 	msr_w(msr, MSR_ALPHA, alpha);
 	msr_w(msr, MSR_DMA_CFG, MSR_DMA_CFG_DEFAULT);
+	/* RGB runs its channels through both paths: sharpen them all */
+	sharp_c = sf->kind == MSR_RGB ? fx->sharpness : 0;
 	if (turned) {
 		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->width, dh,
-				   p->shsub, p->dvsub, false);
+				   p->shsub, p->dvsub, fx->sharpness, sharp_c, false);
 		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->height, dw,
-				   p->svsub, p->dhsub, msr->border);
+				   p->svsub, p->dhsub, fx->sharpness, sharp_c, msr->border);
 	} else {
 		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->height, dh,
-				   p->svsub, p->dvsub, false);
+				   p->svsub, p->dvsub, fx->sharpness, sharp_c, false);
 		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->width, dw,
-				   p->shsub, p->dhsub, msr->border);
+				   p->shsub, p->dhsub, fx->sharpness, sharp_c, msr->border);
 	}
+	msr_program_hist(msr, df, compose, hist_win, hist_edges);
 	msr_program_pass(msr, df, &msr->pass[0]);
 
 	msr_w(msr, MSR_IRQ_STATUS, MSR_IRQ_ALL);
@@ -1450,12 +1602,13 @@ static void msr_device_run(void *priv)
 	struct msr_dev *msr = ctx->msr;
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	struct v4l2_rect crop, compose;
+	struct v4l2_rect crop, compose, hist_win;
+	u16 hist_edges[MSR_HIST_NEDGES];
 	struct msr_orient o;
 	struct msr_pipe p;
 	struct msr_fx fx;
 	unsigned long flags;
-	u32 rotation, alpha, bg;
+	u32 rotation, alpha, bg, hist_mode;
 	bool fill;
 
 	msr_st.run_t0 = ktime_get();
@@ -1472,6 +1625,9 @@ static void msr_device_run(void *priv)
 	fx = ctx->fx;
 	fill = ctx->fill;
 	bg = ctx->bg;
+	hist_mode = ctx->hist_mode;
+	hist_win = ctx->hist_win;
+	memcpy(hist_edges, ctx->hist_edges, sizeof(hist_edges));
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
 	p = msr_ctx_pipe(ctx, &fx);
 	fill = fill && msr_can_fill(ctx->dst) && !msr_full(&compose, &ctx->cap_fmt);
@@ -1494,8 +1650,11 @@ static void msr_device_run(void *priv)
 	msr->npass = msr_plan(msr->pass, &compose, &ctx->cap_fmt, fill);
 	msr->ipass = 0;
 	msr->border = fill ? msr_border_color(ctx->dst, &ctx->cap_fmt, bg) : 0;
+	msr->hist = hist_mode == V4L2_APPLE_MSR_HISTOGRAM_64_BINS ? MSR_HIST_FIXED :
+		    hist_mode == V4L2_APPLE_MSR_HISTOGRAM_9_BINS ? MSR_HIST_EDGES : 0;
 	msr_reset(msr);
-	msr_run_frame(ctx, &p, &crop, &compose, rotation, alpha, &fx, src, dst);
+	msr_run_frame(ctx, &p, &crop, &compose, rotation, alpha, &fx, &hist_win, hist_edges,
+		      src, dst);
 	mod_delayed_work(system_wq, &msr->watchdog, msecs_to_jiffies(MSR_TIMEOUT_MS));
 }
 
@@ -1529,6 +1688,8 @@ static irqreturn_t msr_irq(int irq, void *data)
 			spin_unlock(&msr->hw_lock);
 			return IRQ_HANDLED;
 		}
+		if (ok && msr->hist)
+			msr_read_hist(msr, ctx);
 		msr_w(msr, MSR_IRQ_EN, 0);
 		msr->cur = NULL;
 		msr_st.irq_t = ktime_get();
@@ -1982,13 +2143,25 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_COLORFX_CBCR:
 		fx.cbcr = ctrl->val;
 		break;
+	case V4L2_CID_SHARPNESS:
+		fx.sharpness = ctrl->val;
+		break;
 	case V4L2_CID_BG_COLOR:
 	case V4L2_CID_APPLE_MSR_FILL:
+	case V4L2_CID_APPLE_MSR_HISTOGRAM_MODE:
+	case V4L2_CID_APPLE_MSR_HISTOGRAM_EDGES:
+	case V4L2_CID_APPLE_MSR_HISTOGRAM_WINDOW:
 		spin_lock_irqsave(&ctx->msr->hw_lock, flags);
 		if (ctrl->id == V4L2_CID_BG_COLOR)
 			ctx->bg = ctrl->val;
-		else
+		else if (ctrl->id == V4L2_CID_APPLE_MSR_FILL)
 			ctx->fill = ctrl->val;
+		else if (ctrl->id == V4L2_CID_APPLE_MSR_HISTOGRAM_MODE)
+			ctx->hist_mode = ctrl->val;
+		else if (ctrl->id == V4L2_CID_APPLE_MSR_HISTOGRAM_EDGES)
+			memcpy(ctx->hist_edges, ctrl->p_new.p_u16, sizeof(ctx->hist_edges));
+		else
+			ctx->hist_win = *ctrl->p_new.p_rect;
 		spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
 		return 0;
 	default:
@@ -1997,8 +2170,22 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 	return msr_set_fx(ctx, &fx);
 }
 
+static int msr_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct msr_ctx *ctx = container_of(ctrl->handler, struct msr_ctx, hdl);
+	unsigned long flags;
+
+	if (ctrl->id != V4L2_CID_APPLE_MSR_HISTOGRAM)
+		return -EINVAL;
+	spin_lock_irqsave(&ctx->msr->hw_lock, flags);
+	memcpy(ctrl->p_new.p_u32, ctx->hist, sizeof(ctx->hist));
+	spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
+	return 0;
+}
+
 static const struct v4l2_ctrl_ops msr_ctrl_ops = {
 	.s_ctrl = msr_s_ctrl,
+	.g_volatile_ctrl = msr_g_volatile_ctrl,
 };
 
 static const struct v4l2_ctrl_config msr_ctrl_fill = {
@@ -2010,6 +2197,69 @@ static const struct v4l2_ctrl_config msr_ctrl_fill = {
 	.step = 1,
 };
 
+static const char * const msr_hist_modes[] = { "Off", "64 Bins", "9 Bins", NULL };
+
+static const struct v4l2_ctrl_config msr_ctrl_hist_mode = {
+	.ops = &msr_ctrl_ops,
+	.id = V4L2_CID_APPLE_MSR_HISTOGRAM_MODE,
+	.name = "Histogram Mode",
+	.type = V4L2_CTRL_TYPE_MENU,
+	.max = V4L2_APPLE_MSR_HISTOGRAM_9_BINS,
+	.qmenu = msr_hist_modes,
+};
+
+/* The default edges split the 10-bit values into 9 nearly equal bins */
+static u16 msr_hist_edge(u32 i)
+{
+	return (i + 1) * 1024 / (MSR_HIST_NEDGES + 1) - 1;
+}
+
+static void msr_hist_edges_init(const struct v4l2_ctrl *ctrl, u32 from_idx,
+				union v4l2_ctrl_ptr ptr)
+{
+	for (u32 i = from_idx; i < ctrl->elems; i++)
+		ptr.p_u16[i] = msr_hist_edge(i);
+}
+
+static const struct v4l2_ctrl_type_ops msr_hist_edges_type_ops = {
+	.equal = v4l2_ctrl_type_op_equal,
+	.init = msr_hist_edges_init,
+	.log = v4l2_ctrl_type_op_log,
+	.validate = v4l2_ctrl_type_op_validate,
+};
+
+static const struct v4l2_ctrl_config msr_ctrl_hist_edges = {
+	.ops = &msr_ctrl_ops,
+	.type_ops = &msr_hist_edges_type_ops,
+	.id = V4L2_CID_APPLE_MSR_HISTOGRAM_EDGES,
+	.name = "Histogram Bin Edges",
+	.type = V4L2_CTRL_TYPE_U16,
+	.max = 1023,
+	.step = 1,
+	.dims = { MSR_HIST_NEDGES },
+};
+
+static const struct v4l2_rect msr_hist_win_def = { 0, 0, MSR_MAX_SIZE, MSR_MAX_SIZE };
+
+static const struct v4l2_ctrl_config msr_ctrl_hist_window = {
+	.ops = &msr_ctrl_ops,
+	.id = V4L2_CID_APPLE_MSR_HISTOGRAM_WINDOW,
+	.name = "Histogram Window",
+	.type = V4L2_CTRL_TYPE_RECT,
+	.p_def.p_const = &msr_hist_win_def,
+};
+
+static const struct v4l2_ctrl_config msr_ctrl_hist = {
+	.ops = &msr_ctrl_ops,
+	.id = V4L2_CID_APPLE_MSR_HISTOGRAM,
+	.name = "Histogram",
+	.type = V4L2_CTRL_TYPE_U32,
+	.flags = V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE,
+	.max = U32_MAX,
+	.step = 1,
+	.dims = { MSR_HIST_CHANNELS, MSR_HIST_NBINS },
+};
+
 static int msr_ctrls_init(struct msr_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
@@ -2018,7 +2268,7 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(msr_colorfx); i++)
 		fx_skip &= ~BIT_ULL(msr_colorfx[i].id);
-	v4l2_ctrl_handler_init(hdl, 12);
+	v4l2_ctrl_handler_init(hdl, 17);
 	ctx->rotate = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->hflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->vflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
@@ -2032,9 +2282,16 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 	v4l2_ctrl_new_std_menu(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX, V4L2_COLORFX_SET_CBCR,
 			       fx_skip, V4L2_COLORFX_NONE);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX_CBCR, 0, 0xffff, 1, 0x8080);
+	/* the scalers' filters: sharpen, or blur below 0 */
+	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_SHARPNESS, -100, 100, 1, 0);
 	/* letterboxing: the destination outside the compose rectangle */
 	v4l2_ctrl_new_custom(hdl, &msr_ctrl_fill, NULL);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_BG_COLOR, 0, 0xffffff, 1, 0);
+	/* the destination's histogram */
+	v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_mode, NULL);
+	v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_edges, NULL);
+	v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_window, NULL);
+	v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist, NULL);
 	if (hdl->error) {
 		int ret = hdl->error;
 
@@ -2100,6 +2357,9 @@ static int msr_open(struct file *file)
 	ctx->compose = ctx->crop;
 	ctx->alpha = FIELD_MAX(MSR_ALPHA_VAL);
 	ctx->fx = MSR_FX_DEFAULT;
+	ctx->hist_win = msr_hist_win_def;
+	for (unsigned int i = 0; i < MSR_HIST_NEDGES; i++)
+		ctx->hist_edges[i] = msr_hist_edge(i);
 	ret = msr_ctrls_init(ctx);
 	if (ret)
 		goto err_fh;
