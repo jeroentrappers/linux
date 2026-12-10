@@ -2818,8 +2818,8 @@ static struct page **isp_vbuf_pin_pages(struct isp_vbuf *buf)
 
 static void *isp_vb2_alloc(struct vb2_buffer *vb, struct device *dev, unsigned long size)
 {
-	struct isp_video *v = vb2_get_drv_priv(vb->vb2_queue);
-	struct t8010_isp *isp = v->isp;
+	/* the device is the ISP's, whichever node the queue belongs to */
+	struct t8010_isp *isp = dev_get_drvdata(dev);
 	struct isp_vbuf *buf;
 
 	buf = kzalloc_obj(*buf);
