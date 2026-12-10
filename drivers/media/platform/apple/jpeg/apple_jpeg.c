@@ -594,6 +594,18 @@ static u8 ajpeg_codec_of(enum v4l2_jpeg_chroma_subsampling s)
 	}
 }
 
+/*
+ * The end of a buffer for R_IN_END / R_OUT_END. The DART hands out IOVAs from
+ * the top of its 32-bit space, aligned to the size, so a buffer whose size is
+ * a power of two can end exactly at 4 GiB; its end then wraps to 0 in the
+ * register and the core reads from IOVA 0 (a 1920x1440 NV12 picture is 4 MiB
+ * with this driver's margin). 0xffffffff is the reset value, no limit.
+ */
+static u32 ajpeg_end(dma_addr_t addr, struct vb2_buffer *vb)
+{
+	return min_t(u64, (u64)addr + vb2_plane_size(vb, 0), U32_MAX);
+}
+
 static int ajpeg_run_decode(struct ajpeg_ctx *ctx, struct vb2_v4l2_buffer *src,
 			    struct vb2_v4l2_buffer *dst)
 {
@@ -665,10 +677,10 @@ static int ajpeg_run_decode(struct ajpeg_ctx *ctx, struct vb2_v4l2_buffer *src,
 	ajpeg_w(j, R_SCALE, 0);
 	ajpeg_w(j, R_IN0, in);
 	ajpeg_w(j, R_IN1, in);
-	ajpeg_w(j, R_IN_END, in + vb2_plane_size(&src->vb2_buf, 0));
+	ajpeg_w(j, R_IN_END, ajpeg_end(in, &src->vb2_buf));
 	ajpeg_w(j, R_OUT0, out);
 	ajpeg_w(j, R_OUT1, out + ajpeg_plane1_off(f, bpl, ctx->cap_fmt.height));
-	ajpeg_w(j, R_OUT_END, out + vb2_plane_size(&dst->vb2_buf, 0));
+	ajpeg_w(j, R_OUT_END, ajpeg_end(out, &dst->vb2_buf));
 	ajpeg_w(j, R_PX_P0_STRIDE, bpl);
 	ajpeg_w(j, R_PX_P1_STRIDE, ajpeg_stride1(f, bpl));
 	ajpeg_w(j, R_118, 0);
@@ -788,10 +800,10 @@ static int ajpeg_run_encode(struct ajpeg_ctx *ctx, struct vb2_v4l2_buffer *src,
 	}
 	ajpeg_w(j, R_IN0, in);
 	ajpeg_w(j, R_IN1, in + ajpeg_plane1_off(f, bpl, H));
-	ajpeg_w(j, R_IN_END, (in + vb2_plane_size(&src->vb2_buf, 0)) | 7);
+	ajpeg_w(j, R_IN_END, ajpeg_end(in, &src->vb2_buf) | 7);
 	ajpeg_w(j, R_OUT0, out);
 	ajpeg_w(j, R_OUT1, out);
-	ajpeg_w(j, R_OUT_END, out + vb2_plane_size(&dst->vb2_buf, 0));
+	ajpeg_w(j, R_OUT_END, ajpeg_end(out, &dst->vb2_buf));
 	ajpeg_w(j, R_PX_P0_STRIDE, bpl);
 	ajpeg_w(j, R_PX_P1_STRIDE, ajpeg_stride1(f, bpl));
 	ajpeg_w(j, R_118, 1);
