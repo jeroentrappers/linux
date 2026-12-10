@@ -27,9 +27,10 @@
  * sochot", in the TCC page). iOS's AppleSocHot (AppleSocHot::start at
  * 0xfffffff005c87c44, its interrupt handler at 0xfffffff005c88cdc in the
  * N71m 15.8.8 kernelcache) programs their trip temperatures and assert
- * counts and panics when sochot0 interrupts. This driver only reads them:
- * the SoCHOT registers are shown in debugfs, and the sochot0 interrupt is
- * logged and, if asked for, starts an emergency shutdown.
+ * counts and panics when sochot0 interrupts. The boot chain leaves both
+ * unarmed. Like iOS, this driver arms sochot1 at 120 and 125 C, the ADT
+ * values; sochot0 gets no trip from iOS either, and stays as it is. Its
+ * interrupt is logged and, if asked for, starts an emergency shutdown.
  */
 
 #include <linux/bits.h>
@@ -72,6 +73,16 @@ static bool sochot_shutdown;
 module_param(sochot_shutdown, bool, 0644);
 MODULE_PARM_DESC(sochot_shutdown,
 		 "Start an emergency shutdown when the PMGR SoCHOT interrupts");
+
+static bool sochot_arm = true;
+module_param(sochot_arm, bool, 0444);
+MODULE_PARM_DESC(sochot_arm, "Arm the CPU complex SoCHOT at 120/125 C (default: on)");
+
+/* The ADT sochot1 values, as AppleSocHot::start writes them */
+#define S8003_SOCHOT_TRIP0	120
+#define S8003_SOCHOT_TRIP1	125
+#define S8003_SOCHOT_ASSERT	0x124f80	/* 50 ms at 24 MHz */
+#define S8003_SOCHOT_FAILSAFE	0xc3f
 
 static const char * const s8003_names[] = {
 	"soc0", "soc1", "soc2", "tcc0", "tcc1", "tcc2",
@@ -441,6 +452,24 @@ static int s8003_sochot_init(struct platform_device *pdev,
 	return 0;
 }
 
+/* Arm sochot1 as AppleSocHot::start does: trips, assert counts, then the enables. */
+static void s8003_sochot_arm(struct s8003_thermal *priv)
+{
+	const struct s8003_sochot_desc *d = &s8003_sochots[1];
+	void __iomem *base = priv->page[d->page];
+	unsigned int i;
+
+	writel(S8003_SOCHOT_TRIP0, base + d->trip[0]);
+	writel(S8003_SOCHOT_TRIP1, base + d->trip[1]);
+	for (i = 0; i < 2; i++)
+		writel(readl(base + d->assert_count[i]) | S8003_SOCHOT_ASSERT,
+		       base + d->assert_count[i]);
+	writel(readl(base + d->ctl) | S8003_SOCHOT_FAILSAFE, base + d->ctl);
+
+	dev_info(priv->dev, "CPU complex SoCHOT armed at %u/%u C\n",
+		 S8003_SOCHOT_TRIP0, S8003_SOCHOT_TRIP1);
+}
+
 static int s8003_thermal_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -503,6 +532,9 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 	ret = s8003_sochot_init(pdev, priv);
 	if (ret)
 		return ret;
+
+	if (sochot_arm)
+		s8003_sochot_arm(priv);
 
 	s8003_debugfs_init(priv);
 
