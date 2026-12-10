@@ -528,7 +528,8 @@ struct msr_ctx {
  * @to: what it delivers
  * @from10: the source has 10 bits per sample
  * @to10: the destination has
- * @csc: the converter runs: @from and @to differ, or an effect is on
+ * @csc: the converter runs: @from and @to differ, an effect is on, or 8-bit
+ *	YCbCr becomes 10-bit
  */
 struct msr_pipe {
 	u8 shsub, svsub, dhsub, dvsub;
@@ -625,7 +626,13 @@ static struct msr_pipe msr_pipe(const struct msr_fmt *sf, const struct v4l2_pix_
 		.from10 = sf->ten, .to10 = df->ten,
 	};
 
-	p.csc = sf->kind != MSR_GREY && (p.from != p.to || msr_fx_on(fx));
+	/*
+	 * The block widens 8-bit YCbCr to 10 bits by repeating the top bits:
+	 * that misses the 10-bit ranges by up to 3 codes, the converter gets
+	 * them. Narrowing drops the low bits, which is exact.
+	 */
+	p.csc = sf->kind != MSR_GREY &&
+		(p.from != p.to || msr_fx_on(fx) || (p.from != MSR_CSC_RGB && !p.from10 && p.to10));
 	p.dhsub = p.csc ? 1 : df->hsub;
 	p.dvsub = p.csc ? 1 : df->vsub;
 	return p;
@@ -1323,18 +1330,18 @@ static void msr_program_hist(struct msr_dev *msr, const struct msr_fmt *df,
 		msr_w(msr, MSR_HIST_EDGE(i), edges[i]);
 }
 
-/* The bins of a finished frame, before the reset clears them */
+/*
+ * The bins of a finished frame, before the reset clears them. Greyscale has
+ * one channel; the block's other two count nothing useful.
+ */
 static void msr_read_hist(struct msr_dev *msr, struct msr_ctx *ctx)
 {
 	unsigned int n = msr->hist == MSR_HIST_FIXED ? MSR_HIST_NBINS : MSR_HIST_NEDGES + 1;
-	unsigned int c;
+	unsigned int nc = ctx->dst->kind == MSR_GREY ? 1 : MSR_HIST_CHANNELS;
 
-	for (c = 0; c < MSR_HIST_CHANNELS; c++) {
-		u32 *bins = &ctx->hist[c * MSR_HIST_NBINS];
-
-		__ioread32_copy(bins, msr->regs + MSR_HIST_BINS(c), n);
-		memset(bins + n, 0, (MSR_HIST_NBINS - n) * sizeof(*bins));
-	}
+	memset(ctx->hist, 0, sizeof(ctx->hist));
+	for (unsigned int c = 0; c < nc; c++)
+		__ioread32_copy(&ctx->hist[c * MSR_HIST_NBINS], msr->regs + MSR_HIST_BINS(c), n);
 }
 
 /*
