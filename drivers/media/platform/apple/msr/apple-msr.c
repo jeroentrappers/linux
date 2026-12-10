@@ -1197,13 +1197,15 @@ static void msr_program_pass(struct msr_dev *msr, const struct msr_fmt *df,
  * write clears it. apple-msr/last holds the last frame's IRQ status, debug
  * status and time.
  */
-#define MSR_OVR_MAX	64
+#define MSR_OVR_MAX	1024
 static struct {
 	unsigned int n;
 	u32 off[MSR_OVR_MAX], val[MSR_OVR_MAX];
 	bool orv[MSR_OVR_MAX];
 } msr_ovr;
 static u32 msr_last_st, msr_last_dbg;
+/* readback: "start count" registers read after DONE, before the reset */
+static u32 msr_rb_start, msr_rb_n, msr_rb_val[1024];
 static s64 msr_last_us;
 static DEFINE_MUTEX(msr_ovr_lock);
 static struct dentry *msr_dbg_dir;
@@ -1213,7 +1215,7 @@ static ssize_t msr_ovr_write(struct file *f, const char __user *ubuf, size_t len
 	char *buf, *p, *tok;
 	unsigned int n = 0;
 
-	if (len > 4096)
+	if (len > 65536)
 		return -EINVAL;
 	buf = memdup_user_nul(ubuf, len);
 	if (IS_ERR(buf))
@@ -1274,6 +1276,42 @@ static int msr_last_show(struct seq_file *m, void *v)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(msr_last);
+
+static int msr_rb_show(struct seq_file *m, void *v)
+{
+	for (u32 i = 0; i < msr_rb_n; i++)
+		seq_printf(m, "%#x %#x\n", msr_rb_start + 4 * i, msr_rb_val[i]);
+	return 0;
+}
+
+static int msr_rb_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, msr_rb_show, NULL);
+}
+
+static ssize_t msr_rb_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
+{
+	char buf[64];
+	u32 a, n;
+
+	if (len >= sizeof(buf) || copy_from_user(buf, ubuf, len))
+		return -EINVAL;
+	buf[len] = 0;
+	if (sscanf(buf, "%i %i", &a, &n) != 2 || a & 3 || a >= 0x4000 || n > 1024 || a + 4 * n > 0x4000)
+		return -EINVAL;
+	msr_rb_start = a;
+	msr_rb_n = n;
+	return len;
+}
+
+static const struct file_operations msr_rb_fops = {
+	.owner = THIS_MODULE,
+	.open = msr_rb_open,
+	.read = seq_read,
+	.write = msr_rb_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
 
 /* timing statistics (experiment): sums in ns */
 static struct {
@@ -1505,6 +1543,8 @@ static irqreturn_t msr_irq(int irq, void *data)
 	msr_last_st = st;
 	msr_last_dbg = msr_r(msr, MSR_DEBUG_STATUS);
 	msr_last_us = ktime_us_delta(ktime_get(), msr->started);
+	for (u32 i = 0; i < msr_rb_n; i++)
+		msr_rb_val[i] = msr_r(msr, msr_rb_start + 4 * i);
 	if (ok)
 		dev_dbg(msr->dev, "%ux%u %p4cc -> %ux%u %p4cc: %lld us\n",
 			msr->crop.width, msr->crop.height, &ctx->src->fourcc,
@@ -2177,6 +2217,7 @@ static int msr_probe(struct platform_device *pdev)
 	msr_dbg_dir = debugfs_create_dir(MSR_NAME, NULL);
 	debugfs_create_file("override", 0600, msr_dbg_dir, NULL, &msr_ovr_fops);
 	debugfs_create_file("last", 0400, msr_dbg_dir, NULL, &msr_last_fops);
+	debugfs_create_file("readback", 0600, msr_dbg_dir, NULL, &msr_rb_fops);
 	debugfs_create_file("stats", 0600, msr_dbg_dir, NULL, &msr_stats_fops);
 	debugfs_create_bool("skip_filters", 0600, msr_dbg_dir, &msr_skip_filters);
 	dev_dbg(dev, "version %#x: %s\n", version, video_device_node_name(&msr->vdev));
