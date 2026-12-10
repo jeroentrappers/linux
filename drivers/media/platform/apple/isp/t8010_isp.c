@@ -2650,6 +2650,18 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 		 */
 		if (isp_set_rate(isp, v))
 			dev_warn(isp->dev, "channel %u: AE rate %u fps not taken\n", ch, v->fps);
+		/*
+		 * Continuous autofocus, as the A10's controls start it: the
+		 * A9's firmware takes the same commands, and without them the
+		 * lens stays where it parked
+		 */
+		if (v->cam->af && !isp->soc->controls) {
+			u32 af = 1;
+
+			if (isp_ch_cmd(isp, ch, CMD_CH_AF_CONTINUOUS, 0x10, &af, 1) ||
+			    isp_ch_cmd(isp, ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0))
+				dev_warn(isp->dev, "channel %u: autofocus not started\n", ch);
+		}
 	}
 	return ret;
 }
