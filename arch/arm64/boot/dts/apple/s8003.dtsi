@@ -221,13 +221,14 @@
 
 / {
 	/*
-	 * Trips are margins below the 100 C alarm iBoot programs, not iOS's
-	 * skin temperature policy.
+	 * Trips are margins below iOS's 100 C die alarm, not its skin
+	 * temperature policy. The sensors' alarms interrupt at the next trip
+	 * up, so the zones poll only once a second while cool.
 	 */
 	thermal-zones {
 		soc0-thermal {
 			polling-delay-passive = <100>;
-			polling-delay = <100>;
+			polling-delay = <1000>;
 			thermal-sensors = <&s8003_thermal 0>;
 
 			trips {
@@ -260,7 +261,7 @@
 
 		soc1-thermal {
 			polling-delay-passive = <100>;
-			polling-delay = <100>;
+			polling-delay = <1000>;
 			thermal-sensors = <&s8003_thermal 1>;
 
 			trips {
@@ -293,7 +294,7 @@
 
 		tcc2-thermal {
 			polling-delay-passive = <100>;
-			polling-delay = <100>;
+			polling-delay = <1000>;
 			thermal-sensors = <&s8003_thermal 5>;
 
 			trips {
