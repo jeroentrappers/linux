@@ -345,6 +345,7 @@ struct isp_mode {
 	bool unlisted;		/* taken when asked for (a size or a rate), not enumerated */
 	bool uhd;		/* 3840x2160: only with the "UHD Video" control */
 	u16 crop_w, crop_h;	/* the preset's size, the crop of the A8's stream setup */
+	u16 crop_x;		/* the crop's left edge, if not the preset's */
 };
 
 /* a frame's metadata (H9ISPServices' layout), for the controls */
@@ -2132,7 +2133,10 @@ static const struct isp_mode isp_front_modes[] = {
 /*
  * The A9 (6s): its presets by CH_CAMERA_CONFIG_GET, rear 4 (2048x1152, about
  * 60 fps) and 1 (4032x3024, 12 MP), front 0 (1376x968), 4 (1376x776) and 3
- * (2592x1936, 5 MP). The firmware sets the rate itself (no rate commands
+ * (2592x1936, 5 MP; for the front's sensor the firmware bins it to 1296x968
+ * at CH_CAMERA_CONFIG_SELECT, so a larger crop gives no frames, and the
+ * binned stream does not stop: not used). The
+ * firmware sets the rate itself (no rate commands
  * without a set-file): rear preset 4 ran at about 60 fps, the others are
  * taken as 30. The raw buffers' room is a guess for 16 bits per pixel.
  */
@@ -2156,10 +2160,13 @@ static const struct isp_mode isp_s8000_front_modes[] = {
 	S8000_FRONT(1280, 720, 4, 1376, 776, 192, 32),
 	S8000_FRONT(640, 360, 4, 1376, 776, 192, 32),
 	S8000_FRONT(1376, 776, 4, 1376, 776, 192, 32, .unlisted = true),
-	S8000_FRONT(1600, 1200, 3, 2592, 1936, 224, 96),
-	S8000_FRONT(1024, 768, 3, 2592, 1936, 224, 96),
-	S8000_FRONT(640, 480, 3, 2592, 1936, 224, 96),
-	S8000_FRONT(2592, 1936, 3, 2592, 1936, 224, 96),
+	/*
+	 * 4:3 from the middle of preset 0: preset 3, binned to 1296x968, streams
+	 * but leaves the firmware hung at CH_STOP
+	 */
+	S8000_FRONT(1280, 960, 0, 1288, 968, 192, 32, .crop_x = 44),
+	S8000_FRONT(1024, 768, 0, 1288, 968, 192, 32, .crop_x = 44),
+	S8000_FRONT(640, 480, 0, 1288, 968, 192, 32, .crop_x = 44),
 };
 
 /*
@@ -2599,7 +2606,7 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 	const struct isp_mode *m = v->mode;
 	u32 stride = v->fmt.bytesperline, ch = v->ch;
 	u32 sel[2] = { ch, m->preset }, on[2] = { ch, 1 };
-	u32 crop[5] = { ch, 0, 0, m->crop_w, m->crop_h };
+	u32 crop[5] = { ch, m->crop_x, 0, m->crop_w, m->crop_h };
 	/* +0x14 range 1, +0x18 format 0 (two planes 4:2:0), the strides */
 	u32 out[7] = { ch, m->width, m->height, 1, 0, stride, stride };
 	struct isp_vb *ivb, *batch[BUF_MSG_MAX];
