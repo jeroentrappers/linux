@@ -16,7 +16,13 @@
  * and greyscale. The source can be cropped. Each filter is computed for the
  * exact scale ratio and uses all the taps. Between YCbCr and RGB, or between
  * YCbCr encodings and ranges, the colour space converter runs a 3x3 matrix
- * with offsets; it does not change primaries or transfer functions.
+ * with offsets; it does not change primaries or transfer functions. The same
+ * matrix carries brightness, contrast, saturation, hue and the colour effects
+ * (greyscale, sepia, negative, tints, a fixed chroma) for YCbCr and RGB.
+ * The picture can go anywhere in the destination (the compose rectangle),
+ * and the rest of it can be filled with a colour: the block fills a window
+ * around the picture's right and bottom, and the bars above and left of it
+ * take extra passes in the same job.
  *
  * The A9's colour manager, between the scalers and the converter, adds a
  * histogram of the destination and a curve on RGB: gamma, solarization and a
@@ -68,9 +74,6 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
-#include <linux/debugfs.h>
-#include <linux/seq_file.h>
-#include <linux/uaccess.h>
 
 #include "apple-msr-filters.h"
 
@@ -1463,8 +1466,6 @@ static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step
 	f->sharp_c = sharp_c;
 }
 
-static bool msr_skip_filters;	/* experiment: leave the filter registers alone */
-
 /*
  * One scaler: the filters for its luma and chroma steps and the sharpness,
  * the steps and phases. Sharpening needs it on, as does the fill (@on).
@@ -1489,9 +1490,8 @@ static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 ba
 			msr_w(msr, base + MSR_SC_FILTER_C + 4 * i, (s32)c);
 		}
 	} else {
-		if (!msr_skip_filters)
-			__iowrite32_copy(msr->regs + base + MSR_SC_FILTER, f->words,
-					 taps * MSR_FILTER_PHASES);
+		__iowrite32_copy(msr->regs + base + MSR_SC_FILTER, f->words,
+				 taps * MSR_FILTER_PHASES);
 	}
 	msr_w(msr, base + MSR_SC_INIT_Y, msr_init_phase(step_y));
 	msr_w(msr, base + MSR_SC_INIT_C, msr_init_phase(step_c));
@@ -1645,175 +1645,6 @@ static void msr_read_hist(struct msr_dev *msr, struct msr_ctx *ctx)
 		__ioread32_copy(&ctx->hist[c * MSR_HIST_NBINS], msr->regs + MSR_HIST_BINS(c), n);
 }
 
-/*
- * Experiment hook (not for upstream): debugfs apple-msr/override takes
- * "off=val off=val ..." register writes applied after a frame is programmed,
- * just before it starts; "off|=val" ORs into what the driver wrote. An empty
- * write clears it. apple-msr/last holds the last frame's IRQ status, debug
- * status and time.
- */
-#define MSR_OVR_MAX	1024
-static struct {
-	unsigned int n;
-	u32 off[MSR_OVR_MAX], val[MSR_OVR_MAX];
-	bool orv[MSR_OVR_MAX];
-} msr_ovr;
-static u32 msr_last_st, msr_last_dbg;
-/* readback: "start count" registers read after DONE, before the reset */
-static u32 msr_rb_start, msr_rb_n, msr_rb_val[1024];
-static s64 msr_last_us;
-static DEFINE_MUTEX(msr_ovr_lock);
-static struct dentry *msr_dbg_dir;
-
-static ssize_t msr_ovr_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
-{
-	char *buf, *p, *tok;
-	unsigned int n = 0;
-
-	if (len > 65536)
-		return -EINVAL;
-	buf = memdup_user_nul(ubuf, len);
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
-	mutex_lock(&msr_ovr_lock);
-	p = buf;
-	while ((tok = strsep(&p, " \t\n")) && n < MSR_OVR_MAX) {
-		char *eq = strchr(tok, '=');
-		bool orv = false;
-		u32 off, val;
-
-		if (!*tok || !eq)
-			continue;
-		*eq = 0;
-		if (eq > tok && eq[-1] == '|') {
-			eq[-1] = 0;
-			orv = true;
-		}
-		if (kstrtou32(tok, 0, &off) || kstrtou32(eq + 1, 0, &val) || off >= 0x4000 || off & 3)
-			continue;
-		msr_ovr.off[n] = off;
-		msr_ovr.val[n] = val;
-		msr_ovr.orv[n] = orv;
-		n++;
-	}
-	msr_ovr.n = n;
-	mutex_unlock(&msr_ovr_lock);
-	kfree(buf);
-	return len;
-}
-
-static int msr_ovr_show(struct seq_file *m, void *v)
-{
-	mutex_lock(&msr_ovr_lock);
-	for (unsigned int i = 0; i < msr_ovr.n; i++)
-		seq_printf(m, "%#x%s=%#x\n", msr_ovr.off[i], msr_ovr.orv[i] ? "|" : "", msr_ovr.val[i]);
-	mutex_unlock(&msr_ovr_lock);
-	return 0;
-}
-
-static int msr_ovr_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, msr_ovr_show, NULL);
-}
-
-static const struct file_operations msr_ovr_fops = {
-	.owner = THIS_MODULE,
-	.open = msr_ovr_open,
-	.read = seq_read,
-	.write = msr_ovr_write,
-	.llseek = seq_lseek,
-	.release = single_release,
-};
-
-static int msr_last_show(struct seq_file *m, void *v)
-{
-	seq_printf(m, "irq %#x debug %#x us %lld\n", msr_last_st, msr_last_dbg, msr_last_us);
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(msr_last);
-
-static int msr_rb_show(struct seq_file *m, void *v)
-{
-	for (u32 i = 0; i < msr_rb_n; i++)
-		seq_printf(m, "%#x %#x\n", msr_rb_start + 4 * i, msr_rb_val[i]);
-	return 0;
-}
-
-static int msr_rb_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, msr_rb_show, NULL);
-}
-
-static ssize_t msr_rb_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
-{
-	char buf[64];
-	u32 a, n;
-
-	if (len >= sizeof(buf) || copy_from_user(buf, ubuf, len))
-		return -EINVAL;
-	buf[len] = 0;
-	if (sscanf(buf, "%i %i", &a, &n) != 2 || a & 3 || a >= 0x4000 || n > 1024 || a + 4 * n > 0x4000)
-		return -EINVAL;
-	msr_rb_start = a;
-	msr_rb_n = n;
-	return len;
-}
-
-static const struct file_operations msr_rb_fops = {
-	.owner = THIS_MODULE,
-	.open = msr_rb_open,
-	.read = seq_read,
-	.write = msr_rb_write,
-	.llseek = seq_lseek,
-	.release = single_release,
-};
-
-/* timing statistics (experiment): sums in ns */
-static struct {
-	u64 n, prog, hw, gap, gapn, thr, thrn;
-	ktime_t run_t0, irq_t, last_irq;
-} msr_st;
-
-static int msr_stats_show(struct seq_file *m, void *v)
-{
-	u64 n = msr_st.n ?: 1;
-
-	seq_printf(m, "frames %llu prog_us %llu hw_us %llu gap_us %llu irq_to_thread_us %llu\n",
-		   msr_st.n, div64_u64(msr_st.prog, n * 1000), div64_u64(msr_st.hw, n * 1000),
-		   div64_u64(msr_st.gap, (msr_st.gapn ?: 1) * 1000),
-		   div64_u64(msr_st.thr, (msr_st.thrn ?: 1) * 1000));
-	return 0;
-}
-
-static int msr_stats_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, msr_stats_show, NULL);
-}
-
-static ssize_t msr_stats_write(struct file *f, const char __user *b, size_t len, loff_t *ppos)
-{
-	memset(&msr_st, 0, sizeof(msr_st));
-	return len;
-}
-
-static const struct file_operations msr_stats_fops = {
-	.owner = THIS_MODULE,
-	.open = msr_stats_open,
-	.read = seq_read,
-	.write = msr_stats_write,
-	.llseek = seq_lseek,
-	.release = single_release,
-};
-
-static void msr_apply_overrides(struct msr_dev *msr)
-{
-	mutex_lock(&msr_ovr_lock);
-	for (unsigned int i = 0; i < msr_ovr.n; i++)
-		msr_w(msr, msr_ovr.off[i], msr_ovr.orv[i] ?
-		      msr_r(msr, msr_ovr.off[i]) | msr_ovr.val[i] : msr_ovr.val[i]);
-	mutex_unlock(&msr_ovr_lock);
-}
-
 static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 			  const struct v4l2_rect *crop, const struct v4l2_rect *compose,
 			  u32 rotation, u32 alpha, const struct msr_fx *fx,
@@ -1873,7 +1704,6 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr_w(msr, MSR_IRQ_STATUS, MSR_IRQ_ALL);
 	msr_w(msr, MSR_IRQ_EN, MSR_IRQ_ALL);
 	msr_w(msr, MSR_UPDATE_MASK, MSR_UPDATE_ALL);
-	msr_apply_overrides(msr);
 
 	spin_lock_irqsave(&msr->hw_lock, flags);
 	msr->cur = ctx;
@@ -1881,7 +1711,6 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr->crop = *crop;
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
 	/* the buffers' and the registers' writes before the start */
-	msr_st.prog += ktime_to_ns(ktime_sub(ktime_get(), msr_st.run_t0));
 	writel(1, msr->regs + MSR_START);
 }
 
@@ -1921,12 +1750,6 @@ static void msr_device_run(void *priv)
 	unsigned long flags;
 	u32 rotation, alpha, bg, hist_mode;
 	bool fill;
-
-	msr_st.run_t0 = ktime_get();
-	if (msr_st.last_irq && ktime_us_delta(msr_st.run_t0, msr_st.last_irq) < 100000) {
-		msr_st.gap += ktime_to_ns(ktime_sub(msr_st.run_t0, msr_st.last_irq));
-		msr_st.gapn++;
-	}
 
 	spin_lock_irqsave(&msr->hw_lock, flags);
 	crop = ctx->crop;
@@ -2006,20 +1829,11 @@ static irqreturn_t msr_irq(int irq, void *data)
 			msr_read_hist(msr, ctx);
 		msr_w(msr, MSR_IRQ_EN, 0);
 		msr->cur = NULL;
-		msr_st.irq_t = ktime_get();
-		msr_st.last_irq = msr_st.irq_t;
-		msr_st.hw += ktime_to_ns(ktime_sub(msr_st.irq_t, msr->started));
-		msr_st.n++;
 	}
 	spin_unlock(&msr->hw_lock);
 	if (!st)
 		return IRQ_NONE;
 	cancel_delayed_work(&msr->watchdog);
-	msr_last_st = st;
-	msr_last_dbg = msr_r(msr, MSR_DEBUG_STATUS);
-	msr_last_us = ktime_us_delta(ktime_get(), msr->started);
-	for (u32 i = 0; i < msr_rb_n; i++)
-		msr_rb_val[i] = msr_r(msr, msr_rb_start + 4 * i);
 	if (ok)
 		dev_dbg(msr->dev, "%ux%u %p4cc -> %ux%u %p4cc: %lld us\n",
 			msr->crop.width, msr->crop.height, &ctx->src->fourcc,
@@ -2051,9 +1865,6 @@ static void msr_watchdog(struct work_struct *work)
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
 	if (!ctx)
 		return;
-	msr_last_st = 0xdead;
-	msr_last_dbg = msr_r(msr, MSR_DEBUG_STATUS);
-	msr_last_us = -1;
 	dev_err(msr->dev, "frame timed out: irq status %#x, debug %#x\n",
 		msr_r(msr, MSR_IRQ_STATUS), msr_r(msr, MSR_DEBUG_STATUS));
 	msr_frame_end(msr, ctx, VB2_BUF_STATE_ERROR);
@@ -2847,12 +2658,6 @@ static int msr_probe(struct platform_device *pdev)
 		goto err_m2m;
 	}
 
-	msr_dbg_dir = debugfs_create_dir(MSR_NAME, NULL);
-	debugfs_create_file("override", 0600, msr_dbg_dir, NULL, &msr_ovr_fops);
-	debugfs_create_file("last", 0400, msr_dbg_dir, NULL, &msr_last_fops);
-	debugfs_create_file("readback", 0600, msr_dbg_dir, NULL, &msr_rb_fops);
-	debugfs_create_file("stats", 0600, msr_dbg_dir, NULL, &msr_stats_fops);
-	debugfs_create_bool("skip_filters", 0600, msr_dbg_dir, &msr_skip_filters);
 	dev_dbg(dev, "version %#x: %s\n", version, video_device_node_name(&msr->vdev));
 	return 0;
 
@@ -2867,7 +2672,6 @@ static void msr_remove(struct platform_device *pdev)
 {
 	struct msr_dev *msr = platform_get_drvdata(pdev);
 
-	debugfs_remove_recursive(msr_dbg_dir);
 	video_unregister_device(&msr->vdev);
 	/* no new jobs; a frame in flight ends, by its interrupt or the watchdog */
 	v4l2_m2m_suspend(msr->m2m);
