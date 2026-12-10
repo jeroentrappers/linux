@@ -16,7 +16,8 @@ description: |
   the calibration the boot chain programs.
 
   The sensor specifier is the channel: 0 to 2 select SOC0 to SOC2, 3 to 5
-  select TCC0 to TCC2.
+  select TCC0 to TCC2. Each sensor has its own interrupt, raised when the
+  temperature reaches the sensor's alarm threshold.
 
   Two SoCHOT blocks throttle the SoC in hardware when it overheats:
   "sochot,s5l8955x" sochot0 in the power manager, with its own registers
@@ -44,12 +45,17 @@ properties:
       - const: sochot
 
   interrupts:
-    items:
-      - description: power manager SoCHOT asserted
+    minItems: 1
+    maxItems: 7
+    description:
+      The power manager SoCHOT and the sensors' alarm interrupts, in the
+      order of interrupt-names.
 
   interrupt-names:
+    minItems: 1
+    maxItems: 7
     items:
-      - const: sochot
+      enum: [ sochot, soc0, soc1, soc2, tcc0, tcc1, tcc2 ]
 
   '#thermal-sensor-cells':
     const: 1
@@ -80,8 +86,11 @@ examples:
                   <0x2 0x02230000 0x0 0x1000>,
                   <0x2 0x0e0c4000 0x0 0x1000>;
             reg-names = "soc", "tcc", "sochot";
-            interrupts = <AIC_IRQ 31 IRQ_TYPE_LEVEL_HIGH>;
-            interrupt-names = "sochot";
+            interrupts = <AIC_IRQ 31 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 9 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 11 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 21 IRQ_TYPE_LEVEL_HIGH>;
+            interrupt-names = "sochot", "soc0", "soc1", "tcc2";
             #thermal-sensor-cells = <1>;
         };
     };
