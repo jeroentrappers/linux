@@ -374,6 +374,7 @@ struct isp_video {
 	struct v4l2_pix_format fmt;
 	unsigned int fps;		/* AE's frame-rate cap */
 	unsigned int want_fps;		/* the rate asked for (it picks the sensor mode) */
+	bool rate_asked;		/* a client set the rate: AE holds it */
 	bool hfr;			/* "High Frame Rate": rates above 60 fps offered */
 	bool uhd;			/* "UHD Video": 3840x2160 offered */
 	struct list_head pending;	/* queued before the stream started; isp->lock */
@@ -2205,8 +2206,6 @@ static unsigned int isp_pick_rate(struct isp_video *v, const struct isp_mode *m,
 {
 	unsigned int i;
 
-	if (!v->isp->soc->controls)	/* no rate commands: the firmware's rate */
-		return m->max_fps;
 	for (i = 0; i < ARRAY_SIZE(isp_rates); i++)
 		if (isp_rates[i] <= m->max_fps && isp_rates[i] <= max(fps, 15U))
 			return isp_rates[i];
@@ -2220,14 +2219,20 @@ static unsigned int isp_pick_rate(struct isp_video *v, const struct isp_mode *m,
  * at half its rate in a dim scene without the floor, and 30 fps at about 20
  * with a floor at half. The floor goes down first, so that it never stands
  * above the cap.
+ *
+ * Before the A10, a rate no client asked for is a range, from @v->fps down
+ * to half of it, as iOS's camera preview runs: AE takes longer exposures in a
+ * dim scene. A rate a client set (S_PARM, or the sensor subdevice's frame
+ * interval) is held, as on the A10: video recorded at 30 fps stays at 30.
  */
 static int isp_set_rate(struct t8010_isp *isp, struct isp_video *v)
 {
 	u32 max[2] = { v->ch, v->fps * 256 }, low[2] = { v->ch, v->fps * 128 };
 	u32 fixed[2] = { v->ch, v->fps * 256 };
 
-	if (!isp->soc->controls)
-		return 0;
+	if (!isp->soc->controls && !READ_ONCE(v->rate_asked))
+		return isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, low, 2, NULL) ?:
+		       isp_cmd_simple(isp, CMD_CH_AE_FPS_MAX, 0x10, max, 2, NULL);
 	return isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, low, 2, NULL) ?:
 	       isp_cmd_simple(isp, CMD_CH_AE_FPS_MAX, 0x10, max, 2, NULL) ?:
 	       isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, fixed, 2, NULL);
@@ -2348,8 +2353,6 @@ static unsigned int isp_size_max_fps(struct isp_video *v, const struct isp_mode 
 /* whether @rate is offered for @m's size */
 static bool isp_rate_offered(struct isp_video *v, const struct isp_mode *m, unsigned int rate)
 {
-	if (!v->isp->soc->controls)	/* the firmware's rate only */
-		return rate == m->max_fps;
 	return rate <= isp_size_max_fps(v, m);
 }
 
@@ -2638,19 +2641,15 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 		ret = isp_cmd_simple(isp, CMD_CH_START, 0xc, &ch, 1, NULL);
 	if (!ret) {
 		/*
-		 * AE's rate: from the preset's down to half of it, so that a dim
-		 * scene gets a longer exposure, as iOS's camera preview does. With
-		 * the firmware's default, the front camera's morning-light frames
+		 * AE's rate (isp_set_rate()): held at a rate a client set, else
+		 * from the rate picked down to half of it, so that a dim scene gets a
+		 * longer exposure, as iOS's camera preview does. With the
+		 * firmware's default, the front camera's morning-light frames
 		 * stayed at a mean of 42 of 255; with the floor lowered, AE took
-		 * longer exposures and they rose. The floor goes down first, so it
-		 * never stands above the cap.
+		 * longer exposures and they rose.
 		 */
-		u32 low[2] = { ch, m->max_fps * 128 }, cap[2] = { ch, m->max_fps * 256 };
-
-		if (isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, low, 2, NULL) ||
-		    isp_cmd_simple(isp, CMD_CH_AE_FPS_MAX, 0x10, cap, 2, NULL))
-			dev_warn(isp->dev, "channel %u: AE rate %u..%u fps not taken\n", ch,
-				 m->max_fps / 2, m->max_fps);
+		if (isp_set_rate(isp, v))
+			dev_warn(isp->dev, "channel %u: AE rate %u fps not taken\n", ch, v->fps);
 	}
 	return ret;
 }
@@ -3381,6 +3380,7 @@ static int isp_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
 	v->want_fps = t->numerator ? t->denominator / t->numerator : 30;
+	WRITE_ONCE(v->rate_asked, true);
 	if (!vb2_is_busy(&v->queue))
 		v->mode = isp_mode_for_rate(v, v->mode, min(v->want_fps, isp_rate_cap(v)));
 	v->fps = isp_pick_rate(v, v->mode, min(v->want_fps, isp_rate_cap(v)));
@@ -3977,6 +3977,7 @@ static int isp_sensor_set_frame_interval(struct v4l2_subdev *sd, struct v4l2_sub
 	if (fi->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
 		mutex_lock(&v->lock);
 		v->want_fps = fps;
+		WRITE_ONCE(v->rate_asked, true);
 		if (!vb2_is_busy(&v->queue))
 			v->mode = isp_mode_for_rate(v, v->mode, fps);
 		v->fps = isp_pick_rate(v, v->mode, fps);
