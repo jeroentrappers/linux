@@ -642,7 +642,7 @@ static int g4p_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_fi
 	int ret;
 
 	if ((a->flags & ~(APPLE_G4P_BO_SEPARATE | APPLE_G4P_BO_NOMAP)) ||
-	    !a->size || a->size > SZ_64M ||
+	    !a->size || a->size > SZ_128M ||
 	    ((a->flags & APPLE_G4P_BO_NOMAP) &&
 	     !(a->flags & APPLE_G4P_BO_SEPARATE)))
 		return -EINVAL;
