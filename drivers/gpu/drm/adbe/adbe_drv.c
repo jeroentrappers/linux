@@ -394,13 +394,19 @@ struct adbe_hw {
 };
 
 /* A9 and A10: iOS's AppleH8ADBE0 panics unless ADP_SPDS reads 0x13. */
+/*
+ * A9: layer 1 as an overlay plane, as on the A10. iOS 15's display pipe
+ * driver for it (AppleH7DisplayPipe) blends two layers ("cannot blend more
+ * than 2 layers"), each scaled and YCbCr capable.
+ */
 static const struct adbe_hw adbe_hw_s8000 = {
 	.spds_version = ADP_SPDS_VERSION,
 	.connector_type = DRM_MODE_CONNECTOR_eDP,
 	.panels = adbe_panels_s8000,
+	.overlay = true,
 };
 
-/* A10: the A9's, and layer 1 as an overlay plane */
+/* A10: the A9's */
 static const struct adbe_hw adbe_hw_t8010 = {
 	.spds_version = ADP_SPDS_VERSION,
 	.connector_type = DRM_MODE_CONNECTOR_eDP,
