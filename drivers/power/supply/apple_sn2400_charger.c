@@ -119,6 +119,19 @@ MODULE_PARM_DESC(control,
 		 "Charger control: -1 = follow the DT (default), 0 = read-only, 1 = run the charging policy");
 
 /*
+ * A USB host caps the input at its grant, 500 mA from a USB 2.0 port. Many
+ * computer ports give more (a BC 1.2 charging downstream port gives 1.5 A
+ * while enumerated; under iOS an iPhone 8 draws 900 mA from a laptop port),
+ * but this driver does not detect the port type. Opt-in: with a USB host, let
+ * the input go above the grant, up to this value; VBUS droop still finds what
+ * the source gives.
+ */
+static unsigned int usb_host_max_ma;
+module_param(usb_host_max_ma, uint, 0644);
+MODULE_PARM_DESC(usb_host_max_ma,
+		 "Input limit with a USB host, in mA, when above its grant (default 0 = the grant)");
+
+/*
  * Charge limit, opt-in: with VBUS present, battery charging stops at the end
  * threshold (the charge current limit 0x0d goes to 0; the input still
  * powers the phone, so the battery is neither charged nor drained) and
@@ -459,7 +472,7 @@ static unsigned int sn2400_input_cap(struct sn2400_charger *charger)
 	unsigned int cap = charger->session_max_input_ua;
 
 	if (sn2400_usb_host(charger, grant))
-		cap = min(cap, grant);
+		cap = min(cap, max(grant, READ_ONCE(usb_host_max_ma) * 1000));
 	if (charger->thermal_level == SN2400_THERMAL_REDUCED)
 		cap = min(cap, SN2400_THERMAL_REDUCED_UA);
 
