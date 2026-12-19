@@ -43,7 +43,14 @@
 /*
  * most: 0x84-byte descriptors after 0x80 in 8 KiB (iOS starts at 11 and grows)
  */
-#define G4P_PB_BLOCKS		61
+/*
+ * the descriptors are a chain (word 0: the next one) and the PM free-page
+ * stack holds 0x300 blocks: chains past 61 in a larger descriptor area. 256
+ * (32 MiB) renders a 1200 x 1200 grid (2.9 M triangles: GLES3.1
+ * draw_indirect.compute_interop.large); 61 stalled the TA on 500 x 500
+ */
+#define G4P_PB_BLOCKS		256
+#define G4P_PB_BLOCKS_MAX	512
 #define G4P_PB_BLOCK		SZ_128K
 
 /*
@@ -52,7 +59,7 @@
  */
 static unsigned int pb_blocks = G4P_PB_BLOCKS;
 module_param(pb_blocks, uint, 0444);
-MODULE_PARM_DESC(pb_blocks, "parameter buffer in 128 KiB blocks (2..61, default 61)");
+MODULE_PARM_DESC(pb_blocks, "parameter buffer in 128 KiB blocks (2..512, default 256)");
 /* = APPLE_G4P_USER_VA_END: kernel-owned top of each space */
 #define G4P_PM_VA		0x33c000000ULL
 /* free-page stack (0x300 blocks x 32 pages x 4 bytes) */
@@ -85,8 +92,8 @@ struct g4p_render {
 	 * PB descriptors: buffer header at +0, descriptors from +0x80 (shared)
 	 */
 	struct g4p_bo pbd;
-	void *pb_cpu[G4P_PB_BLOCKS];
-	dma_addr_t pb_dma[G4P_PB_BLOCKS];
+	void *pb_cpu[G4P_PB_BLOCKS_MAX];
+	dma_addr_t pb_dma[G4P_PB_BLOCKS_MAX];
 	u32 seq;
 	u32 wr[2];			/* channel ring write indices */
 	unsigned int pm_vm;		/* address space the PB/PM set is installed for */
@@ -122,7 +129,7 @@ void g4p_render_free(struct g4p *g)
 
 	if (!r)
 		return;
-	for (unsigned int i = 0; i < G4P_PB_BLOCKS; i++)
+	for (unsigned int i = 0; i < G4P_PB_BLOCKS_MAX; i++)
 		if (r->pb_cpu[i])
 			dma_free_coherent(g->dev, G4P_PB_BLOCK, r->pb_cpu[i], r->pb_dma[i]);
 	for (unsigned int i = 0; i < G4P_NR_VM; i++)
@@ -156,9 +163,9 @@ static int g4p_render_init(struct g4p *g)
 		ret = g4p_boot_carve(g, 0, SZ_4K, &r->stamp);
 	if (!ret)
 		ret = g4p_boot_carve(g, 1, SZ_4K, &r->shared);
+	pb_blocks = clamp(pb_blocks, 2u, (unsigned int)G4P_PB_BLOCKS_MAX);
 	if (!ret)
-		ret = g4p_boot_carve(g, 1, SZ_8K, &r->pbd);
-	pb_blocks = clamp(pb_blocks, 2u, (unsigned int)G4P_PB_BLOCKS);
+		ret = g4p_boot_carve(g, 1, max_t(size_t, SZ_8K, 0x80 + 0x84 * pb_blocks), &r->pbd);
 	for (unsigned int i = 0; i < pb_blocks && !ret; i++) {
 		r->pb_cpu[i] = dma_alloc_coherent(g->dev, G4P_PB_BLOCK, &r->pb_dma[i], GFP_KERNEL);
 		if (!r->pb_cpu[i])
