@@ -7,6 +7,7 @@
 #include <linux/atomic.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+#include <linux/pm_qos.h>
 #include <linux/types.h>
 #include <linux/list.h>
 #include <linux/workqueue.h>
@@ -86,6 +87,12 @@ struct g4p {
 	u32 bridge10_cfg[2];			/* offset, value */
 	u32 bridge11_cfg[G4P_BRIDGE11_WORDS];	/* words from offset 0 */
 	struct mutex lock;
+	/* CPU minimum clock while GPU work is submitted (g4p_drv.c cpu_boost_khz) */
+	struct cpufreq_policy *cpu_policy;
+	struct freq_qos_request cpu_qos;
+	struct mutex cpu_qos_lock;
+	struct delayed_work cpu_unboost;
+	unsigned int cpu_boost_cur;		/* kHz requested now, 0 = none */
 	bool powered;
 	/* Fender state requested at the last wake / change */
 	u32 perf_cur;
@@ -359,6 +366,9 @@ void g4p_drm_pool_free(struct g4p *g);
 void g4p_drm_reap(struct g4p *g);
 void g4p_drm_irq(struct g4p *g);
 void g4p_drm_cancel_inflight(struct g4p *g, int err);
+
+/* Raise the CPU's minimum clock for the next cpu_boost_ms (g4p_drv.c) */
+void g4p_cpu_boost(struct g4p *g);
 
 /*
  * A sleep while waiting for the GPU, counted as I/O wait (g4p_drv.c iowait_boost)

@@ -23,6 +23,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
+#include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/sched.h>
 #include <linux/interrupt.h>
@@ -76,6 +77,84 @@ static int g4p_irq_from_param(struct device *dev, unsigned int fw_irq)
 		 "no interrupt in the DT: using AIC IRQ 0x%x (module parameter) as virq %d\n",
 		fw_irq, irq);
 	return irq;
+}
+
+static unsigned int cpu_boost_khz = 1128000;
+module_param(cpu_boost_khz, uint, 0644);
+MODULE_PARM_DESC(cpu_boost_khz,
+		 "CPU minimum clock while GPU work is submitted, kHz (0 = off; cpufreq clamps to its range)");
+static unsigned int cpu_boost_ms = 50;
+module_param(cpu_boost_ms, uint, 0644);
+MODULE_PARM_DESC(cpu_boost_ms, "how long the CPU boost outlives the last GPU submission, ms");
+
+/*
+ * A frame here is CPU and GPU work in series: the submitting thread builds
+ * the commands, copies texture data on the CPU, then sleeps until the render
+ * is done. To schedutil that thread is only partly busy, so it settles at a
+ * middle clock and the CPU steps of every frame run slowly (iPhone 6, 1024²
+ * draws: 4700 per second under schedutil, 5900 with the clock at the top,
+ * at the same current under load). Like the CPU performance controller on
+ * iOS, ask cpufreq for a minimum clock while GPU work keeps coming and drop
+ * the request cpu_boost_ms after the last submission, so an idle phone keeps
+ * its low clocks. 1128 MHz, not the top 1392: at the top the CPU reaches its
+ * ~70 C trip within a minute and is throttled to 840 MHz; 1128 MHz kept
+ * 120 s of 1024² draws at 6050 -> 5250 per second (no boost: 5700 -> 4900)
+ * at a lower current.
+ */
+static void g4p_cpu_unboost_work(struct work_struct *work)
+{
+	struct g4p *g = container_of(to_delayed_work(work), struct g4p, cpu_unboost);
+
+	mutex_lock(&g->cpu_qos_lock);
+	if (g->cpu_boost_cur) {
+		freq_qos_update_request(&g->cpu_qos, FREQ_QOS_MIN_DEFAULT_VALUE);
+		g->cpu_boost_cur = 0;
+	}
+	mutex_unlock(&g->cpu_qos_lock);
+}
+
+void g4p_cpu_boost(struct g4p *g)
+{
+	unsigned int khz = READ_ONCE(cpu_boost_khz);
+
+	if (!g->cpu_policy || !khz)
+		return;
+	mutex_lock(&g->cpu_qos_lock);
+	if (g->cpu_boost_cur != khz) {
+		freq_qos_update_request(&g->cpu_qos, khz);
+		g->cpu_boost_cur = khz;
+	}
+	mod_delayed_work(system_wq, &g->cpu_unboost,
+			 msecs_to_jiffies(READ_ONCE(cpu_boost_ms)));
+	mutex_unlock(&g->cpu_qos_lock);
+}
+
+static void g4p_cpu_boost_init(struct g4p *g)
+{
+	int ret;
+
+	mutex_init(&g->cpu_qos_lock);
+	INIT_DELAYED_WORK(&g->cpu_unboost, g4p_cpu_unboost_work);
+	g->cpu_policy = cpufreq_cpu_get(0);
+	if (!g->cpu_policy)
+		return;
+	ret = freq_qos_add_request(&g->cpu_policy->constraints, &g->cpu_qos,
+				   FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
+	if (ret < 0) {
+		dev_warn(g->dev, "no CPU clock request: %d\n", ret);
+		cpufreq_cpu_put(g->cpu_policy);
+		g->cpu_policy = NULL;
+	}
+}
+
+static void g4p_cpu_boost_fini(struct g4p *g)
+{
+	if (!g->cpu_policy)
+		return;
+	cancel_delayed_work_sync(&g->cpu_unboost);
+	freq_qos_remove_request(&g->cpu_qos);
+	cpufreq_cpu_put(g->cpu_policy);
+	g->cpu_policy = NULL;
 }
 
 static bool iowait_boost = true;
@@ -1066,6 +1145,7 @@ static int g4p_probe(struct platform_device *pdev)
 		if (IS_ERR(cdev))
 			dev_warn(dev, "GPU is not a cooling device: %pe\n", cdev);
 	}
+	g4p_cpu_boost_init(g);
 	ret = g4p_drm_register(g);
 	if (ret)
 		dev_warn(dev, "DRM device not registered: %d\n", ret);
@@ -1078,6 +1158,7 @@ static void g4p_remove(struct platform_device *pdev)
 	struct g4p *g = platform_get_drvdata(pdev);
 
 	g4p_drm_unregister(g);
+	g4p_cpu_boost_fini(g);
 	debugfs_remove_recursive(g->debugfs);
 	mutex_lock(&g->lock);
 	g4p_power_off_locked(g);

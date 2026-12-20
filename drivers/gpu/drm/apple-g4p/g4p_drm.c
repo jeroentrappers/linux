@@ -918,6 +918,7 @@ static int g4p_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 
 	if ((a->flags & ~APPLE_G4P_SUBMIT_ASYNC) || !a->job_size || a->job_size > SZ_1M)
 		return -EINVAL;
+	g4p_cpu_boost(g);
 	if (a->out_sync) {
 		sync = drm_syncobj_find(file, a->out_sync);
 		if (!sync)
@@ -1080,6 +1081,7 @@ static int g4p_ioctl_submit_render(struct drm_device *drm, void *data, struct dr
 		return -EPERM;
 	if (a->flags & ~APPLE_G4P_RENDER_TIMEOUT)
 		return -EINVAL;
+	g4p_cpu_boost(g);
 	/*
 	 * 9.69: large renders (GLES3.1 draw_indirect 500 x 500 grids) took
 	 * longer than the fixed 2 s
