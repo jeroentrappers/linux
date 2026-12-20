@@ -2071,13 +2071,18 @@ int g4p_boot_cl_job(struct g4p *g, unsigned int which)
 	j->chan_10 = READ_ONCE(*(u32 *)(ctl + 0x10));
 	j->stamp0 = READ_ONCE(*(u32 *)j->misc.cpu);
 	j->stamp1 = READ_ONCE(*(u32 *)(j->misc.cpu + 4));
-	if (which >= 5)
+	/*
+	 * The C5..C7 bring-up kernels' result word. Not for user jobs (C8):
+	 * at ~6 compute jobs per render this printed thousands of lines a
+	 * second to the framebuffer console and froze the phone.
+	 */
+	if (which >= 5 && which < 8)
 		for (unsigned int o = 0x700; o < SZ_4K; o += 4)	/* where did the value land? */
 			if (READ_ONCE(*(u32 *)(b->pds.cpu + o)) == G4P_C5_VALUE)
 				dev_info(g->dev,
 					 "C%u: 0x%x found at PDS page +0x%x\n",
 					 which, G4P_C5_VALUE, o);
-	if (which >= 5)
+	if (which >= 5 && which < 8)
 		dev_info(g->dev,
 			 "C%u: word at GPU VA 0x%llx = 0x%08x (kernel stores 0x%x)\n",
 			which, (u64)b->pds.gpuva + G4P_C5_OUT,
