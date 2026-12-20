@@ -360,4 +360,9 @@ void g4p_drm_reap(struct g4p *g);
 void g4p_drm_irq(struct g4p *g);
 void g4p_drm_cancel_inflight(struct g4p *g, int err);
 
+/*
+ * A sleep while waiting for the GPU, counted as I/O wait (g4p_drv.c iowait_boost)
+ */
+void g4p_wait_usleep(unsigned long min_us, unsigned long max_us);
+
 #endif

@@ -2056,12 +2056,12 @@ int g4p_boot_cl_job(struct g4p *g, unsigned int which)
 		 * longer than its range.
 		 */
 		if (which == 8 && j->us >= 100)
-			usleep_range(20, 30);
+			g4p_wait_usleep(20, 30);
 		else
 			udelay(20);
 	}
 	if (which == 8)
-		usleep_range(200, 220);
+		g4p_wait_usleep(200, 220);
 	else
 		udelay(200);
 	rmb();	/* the firmware writes before reading them */

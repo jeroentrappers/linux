@@ -511,7 +511,7 @@ int g4p_render_submit(struct g4p *g, unsigned int ctx, const void *ta,
 		 * measured: a sleep lasts longer than its range)
 		 */
 		if (us >= 100)
-			usleep_range(40, 60);
+			g4p_wait_usleep(40, 60);
 		else
 			udelay(50);
 	}
