@@ -378,6 +378,14 @@ static void g4p_render_nodes(struct g4p *g, struct g4p_render *r, void *s,
 }
 
 /*
+ * the render completion poll: every render_poll_us (sleeping from 100 us on,
+ * up to 1.5 x as long)
+ */
+static unsigned int render_poll_us = 40;
+module_param(render_poll_us, uint, 0644);
+MODULE_PARM_DESC(render_poll_us, "render completion poll interval in us (5..1000)");
+
+/*
  * One render pass of address space @ctx (bound to a hardware slot): @ta / @td
  * are the user's command bodies. Called with g->lock held, the firmware booted
  * and nothing else in flight.
@@ -511,9 +519,10 @@ int g4p_render_submit(struct g4p *g, unsigned int ctx, const void *ta,
 		 * measured: a sleep lasts longer than its range)
 		 */
 		if (us >= 100)
-			g4p_wait_usleep(40, 60);
+			g4p_wait_usleep(clamp(render_poll_us, 5U, 1000U),
+					clamp(render_poll_us, 5U, 1000U) * 3 / 2);
 		else
-			udelay(50);
+			udelay(clamp(render_poll_us + 10, 5U, 50U));
 	}
 	/* the 3D stamp before the render target it guards */
 	rmb();
