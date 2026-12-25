@@ -106,6 +106,157 @@ static unsigned int g4p_file_ctx(struct drm_file *file)
 
 #define G4P_SEP_VA	0x320000000ULL
 
+/*
+ * Memory of a DRM buffer. The GPU reaches it through its page tables, 4 KiB at
+ * a time, so it only has to be contiguous for the display driver (scanout
+ * buffers are imported from there): one block when there is one, else pieces.
+ * The CMA area fragments under load: a 38 MiB texture failed with 100 MiB
+ * free.
+ */
+static uint bo_chunks = 1;
+module_param(bo_chunks, uint, 0644);
+MODULE_PARM_DESC(bo_chunks,
+		 "buffers from pieces: 0 never, 1 when no contiguous block is free (default), 2 always (testing)");
+
+static size_t g4p_chunk_bytes(const struct g4p_bo *mem, unsigned int i)
+{
+	return min(mem->chunk_size, mem->size - i * mem->chunk_size);
+}
+
+static void g4p_mem_free(struct g4p *g, struct g4p_bo *mem)
+{
+	if (!mem->chunk) {
+		dma_free_coherent(g->dev, mem->size, mem->cpu, mem->dma);
+		return;
+	}
+	for (unsigned int i = 0; i < mem->nchunk; i++)
+		if (mem->chunk[i].cpu)
+			dma_free_coherent(g->dev, g4p_chunk_bytes(mem, i),
+					  mem->chunk[i].cpu, mem->chunk[i].dma);
+	kvfree(mem->chunk);
+	mem->chunk = NULL;
+}
+
+static int g4p_mem_alloc(struct g4p *g, struct g4p_bo *mem, size_t size)
+{
+	static const size_t sizes[] = { SZ_1M, SZ_64K, SZ_4K };
+
+	mem->size = size;
+	if (bo_chunks < 2 || size <= SZ_4K) {
+		mem->cpu = dma_alloc_coherent(g->dev, size, &mem->dma, GFP_KERNEL | __GFP_NOWARN);
+		if (mem->cpu)
+			return 0;
+		mem->dma = 0;
+	}
+	for (unsigned int s = 0; bo_chunks && s < ARRAY_SIZE(sizes); s++) {
+		unsigned int i;
+
+		if (sizes[s] >= size)
+			continue;
+		mem->chunk_size = sizes[s];
+		mem->nchunk = DIV_ROUND_UP(size, sizes[s]);
+		mem->chunk = kvcalloc(mem->nchunk, sizeof(*mem->chunk), GFP_KERNEL);
+		if (!mem->chunk)
+			return -ENOMEM;
+		for (i = 0; i < mem->nchunk; i++) {
+			mem->chunk[i].cpu = dma_alloc_coherent(g->dev, g4p_chunk_bytes(mem, i),
+							       &mem->chunk[i].dma,
+							       GFP_KERNEL | __GFP_NOWARN |
+							       __GFP_RETRY_MAYFAIL);
+			if (!mem->chunk[i].cpu)
+				break;
+		}
+		if (i == mem->nchunk) {
+			dev_dbg(g->dev, "%zu KiB buffer in %u pieces\n", size / SZ_1K, i);
+			return 0;
+		}
+		g4p_mem_free(g, mem);
+	}
+	return -ENOMEM;
+}
+
+/* map [offset, offset + size) of @mem at @va of context @ctx; nothing stays mapped on failure */
+static int g4p_mem_map(struct g4p *g, const struct g4p_bo *mem, unsigned int ctx, u64 va,
+		       size_t offset, size_t size)
+{
+	size_t done = 0;
+	int ret = 0;
+
+	if (!mem->chunk) {
+		ret = g4p_boot_map_range(g, ctx, va, mem->dma + offset, size);
+	} else {
+		while (done < size && !ret) {
+			const unsigned int i = (offset + done) / mem->chunk_size;
+			const size_t in = (offset + done) % mem->chunk_size;
+			const size_t n = min(size - done, g4p_chunk_bytes(mem, i) - in);
+
+			ret = g4p_boot_map_range(g, ctx, va + done, mem->chunk[i].dma + in, n);
+			done += n;
+		}
+	}
+	if (ret)
+		g4p_boot_unmap_range(g, ctx, va, size);
+	return ret;
+}
+
+/* the buffer's pages, one entry per piece */
+static int g4p_mem_sgtable(struct g4p *g, const struct g4p_bo *mem, struct sg_table *sgt)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+	int ret;
+
+	if (!mem->chunk)
+		return dma_get_sgtable(g->dev, sgt, mem->cpu, mem->dma, mem->size);
+	ret = sg_alloc_table(sgt, mem->nchunk, GFP_KERNEL);
+	if (ret)
+		return ret;
+	for_each_sgtable_sg(sgt, sg, i) {
+		const size_t n = g4p_chunk_bytes(mem, i);
+		struct sg_table one;
+
+		ret = dma_get_sgtable(g->dev, &one, mem->chunk[i].cpu, mem->chunk[i].dma, n);
+		if (ret) {
+			sg_free_table(sgt);
+			return ret;
+		}
+		sg_set_page(sg, sg_page(one.sgl), n, 0);
+		sg_free_table(&one);
+	}
+	return 0;
+}
+
+/* a CPU mapping from the start of the buffer (the VMA may be shorter) */
+static int g4p_mem_mmap(struct g4p *g, const struct g4p_bo *mem, struct vm_area_struct *vma)
+{
+	const size_t len = vma->vm_end - vma->vm_start;
+	struct scatterlist *sg;
+	struct sg_table sgt;
+	unsigned int i;
+	size_t off = 0;
+	int ret;
+
+	vma->vm_pgoff = 0;
+	if (!mem->chunk)
+		return dma_mmap_coherent(g->dev, vma, mem->cpu, mem->dma, mem->size);
+	ret = g4p_mem_sgtable(g, mem, &sgt);
+	if (ret)
+		return ret;
+	/* as the coherent mapping of the kernel's: normal, not cached */
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	for_each_sgtable_sg(&sgt, sg, i) {
+		const size_t n = min_t(size_t, sg->length, len - off);
+
+		ret = remap_pfn_range(vma, vma->vm_start + off, page_to_pfn(sg_page(sg)), n,
+				      vma->vm_page_prot);
+		off += n;
+		if (ret || off >= len)
+			break;
+	}
+	sg_free_table(&sgt);
+	return ret;
+}
+
 struct g4p_zombie {
 	struct g4p_bo mem;
 	struct list_head node;
@@ -123,7 +274,7 @@ void g4p_drm_reap(struct g4p *g)
 	if (g->wedged)	/* re/GPU-RECOVERY.md: never while the core may still write them */
 		return;
 	list_for_each_entry_safe(z, t, &g->zombies, node) {
-		dma_free_coherent(g->dev, z->mem.size, z->mem.cpu, z->mem.dma);
+		g4p_mem_free(g, &z->mem);
 		list_del(&z->node);
 		kfree(z);
 	}
@@ -260,7 +411,7 @@ static void g4p_gem_free(struct drm_gem_object *obj)
 	}
 	if (bo->separate && !bo->mapped) {
 		if (!g->wedged)
-			dma_free_coherent(g->dev, bo->mem.size, bo->mem.cpu, bo->mem.dma);
+			g4p_mem_free(g, &bo->mem);
 		/* re/GPU-RECOVERY.md: stale translations may remain */
 		else if (!g4p_park(g, &bo->mem))
 			dev_warn(g->dev, "GPU wedged: buffer memory leaked\n");
@@ -281,7 +432,7 @@ static void g4p_gem_free(struct drm_gem_object *obj)
 			if (!g->wedged)
 				g4p_recover_locked(g, "flush after a buffer's unmap");
 		} else {
-			dma_free_coherent(g->dev, bo->mem.size, bo->mem.cpu, bo->mem.dma);
+			g4p_mem_free(g, &bo->mem);
 		}
 	} else {
 		/*
@@ -310,10 +461,8 @@ static int g4p_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 	if (vma->vm_end - vma->vm_start > (unsigned long)bo->npages * SZ_4K)
 		return -EINVAL;
 	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
-	if (bo->separate) {
-		vma->vm_pgoff = 0;
-		return dma_mmap_coherent(g->dev, vma, bo->mem.cpu, bo->mem.dma, bo->mem.size);
-	}
+	if (bo->separate)
+		return g4p_mem_mmap(g, &bo->mem, vma);
 	/*
 	 * dma_mmap_coherent() maps the pool from page vm_pgoff: point it at
 	 * this buffer's pages
@@ -351,7 +500,7 @@ static struct sg_table *g4p_gem_get_sg_table(struct drm_gem_object *obj)
 	if (!sgt)
 		return ERR_PTR(-ENOMEM);
 	if (bo->separate)
-		ret = dma_get_sgtable(g->dev, sgt, bo->mem.cpu, bo->mem.dma, bo->mem.size);
+		ret = g4p_mem_sgtable(g, &bo->mem, sgt);
 	else
 		ret = dma_get_sgtable(g->dev, sgt,
 				      g->pool.cpu + (size_t)bo->first * SZ_4K,
@@ -409,13 +558,12 @@ int g4p_drm_map_separate(struct g4p *g)
 
 	list_for_each_entry(bo, &g->sep_bos, node)
 		if (!ret)
-			ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva,
-						 bo->mem.dma, bo->mem.size);
+			ret = g4p_mem_map(g, &bo->mem, bo->ctx, bo->mem.gpuva,
+					  0, bo->mem.size);
 	list_for_each_entry(m, &g->maps, node)
 		if (!ret)
-			ret = g4p_boot_map_range(g, m->ctx, m->va,
-						 m->bo->mem.dma + m->offset,
-						 m->size);
+			ret = g4p_mem_map(g, &m->bo->mem, m->ctx, m->va,
+					  m->offset, m->size);
 	return ret;
 }
 
@@ -430,12 +578,11 @@ static int g4p_bo_create_separate(struct g4p *g, struct drm_file *file,
 	bo->separate = true;
 	bo->ctx = gf->ctx;
 	bo->npages = n;	/* mmap size check */
-	bo->mem.cpu = dma_alloc_coherent(g->dev, size, &bo->mem.dma, GFP_KERNEL);
-	if (!bo->mem.cpu) {
+	ret = g4p_mem_alloc(g, &bo->mem, size);
+	if (ret) {
 		kfree(bo);
-		return -ENOMEM;
+		return ret;
 	}
-	bo->mem.size = size;
 	mutex_lock(&g->lock);
 	ret = 0;
 	if (!(a->flags & APPLE_G4P_BO_NOMAP)) {
@@ -452,7 +599,7 @@ static int g4p_bo_create_separate(struct g4p *g, struct drm_file *file,
 		bo->mem.gpuva = gf->sep_next;
 		gf->sep_next += ALIGN(size, SZ_64K);	/* a gap between buffers: overruns fault */
 		/* post-boot if running */
-		ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva, bo->mem.dma, size);
+		ret = g4p_mem_map(g, &bo->mem, bo->ctx, bo->mem.gpuva, 0, size);
 		if (!ret) {
 			list_add_tail(&bo->node, &g->sep_bos);
 			bo->mapped = true;
@@ -461,7 +608,7 @@ static int g4p_bo_create_separate(struct g4p *g, struct drm_file *file,
 unlock:
 	mutex_unlock(&g->lock);
 	if (ret) {
-		dma_free_coherent(g->dev, size, bo->mem.cpu, bo->mem.dma);
+		g4p_mem_free(g, &bo->mem);
 		kfree(bo);
 		return ret;
 	}
@@ -545,9 +692,8 @@ static int g4p_vm_bind_range_locked(struct g4p *g, struct g4p_gem *bo,
 		.offset = a->offset,
 		.size = a->size,
 	};
-	ret = g4p_boot_map_range(g, m->ctx, m->va, bo->mem.dma + m->offset, m->size);
+	ret = g4p_mem_map(g, &bo->mem, m->ctx, m->va, m->offset, m->size);
 	if (ret) {
-		g4p_boot_unmap_range(g, m->ctx, m->va, m->size);
 		kfree(m);
 		return ret;
 	}
@@ -603,8 +749,8 @@ static int g4p_ioctl_vm_bind(struct drm_device *drm, void *data, struct drm_file
 			ret = -EBUSY;
 		} else {
 			bo->mem.gpuva = a->gpu_va;
-			ret = g4p_boot_map_range(g, bo->ctx, bo->mem.gpuva,
-						 bo->mem.dma, bo->mem.size);
+			ret = g4p_mem_map(g, &bo->mem, bo->ctx, bo->mem.gpuva,
+					  0, bo->mem.size);
 			if (!ret) {
 				list_add_tail(&bo->node, &g->sep_bos);
 				bo->mapped = true;

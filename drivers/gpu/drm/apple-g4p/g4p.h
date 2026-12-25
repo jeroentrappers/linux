@@ -72,6 +72,19 @@ struct g4p_bo {
 	size_t size;
 	u64 gpuva;
 	bool view;	/* carved out of another buffer: not freed on its own */
+	/*
+	 * DRM buffers (g4p_mem_alloc): no contiguous block of @size was free:
+	 * @nchunk pieces of @chunk_size bytes (the last one shorter), @cpu
+	 * NULL and @dma 0
+	 */
+	struct g4p_chunk *chunk;
+	unsigned int nchunk;
+	size_t chunk_size;
+};
+
+struct g4p_chunk {
+	void *cpu;
+	dma_addr_t dma;
 };
 
 struct g4p {
