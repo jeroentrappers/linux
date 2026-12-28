@@ -1162,7 +1162,12 @@ static int g4p_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 				g4p_fail_inflight(g, ret, ret, 0);
 			} else {
 				g4p_drm_irq(g);	/* very short jobs: already done */
-				if (!delayed_work_pending(&g->timeout_work))
+				/*
+				 * alone in flight: the timer may still be pending with
+				 * the deadline of a job that is long done
+				 */
+				if (READ_ONCE(g->fq_head) - READ_ONCE(g->fq_tail) == 1 ||
+				    !delayed_work_pending(&g->timeout_work))
 					g4p_arm_timeout(g);
 			}
 			if (sync)
