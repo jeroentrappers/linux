@@ -2060,9 +2060,7 @@ int g4p_boot_cl_job(struct g4p *g, unsigned int which)
 		else
 			udelay(20);
 	}
-	if (which == 8)
-		g4p_wait_usleep(200, 220);
-	else
+	if (which != 8)	/* the bring-up jobs' report below; user jobs are done at their stamp */
 		udelay(200);
 	rmb();	/* the firmware writes before reading them */
 	j->which = which;
